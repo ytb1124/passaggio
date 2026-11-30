@@ -485,6 +485,33 @@ def timbre_similarity(cand: np.ndarray, target: np.ndarray) -> float:
     return float(cos[act].mean())
 
 
+# Sounds a pitched track can be played with (names match the app's editor sample keys).
+SOUNDS = ("piano", "electric_piano", "guitar", "electric_bass", "upright_bass", "strings", "pad")
+
+
+def default_sound(program: int) -> str:
+    """GM program -> sound. Nothing is dropped: families without their own samples go to keys or pad."""
+    if program in (4, 5):
+        return "electric_piano"
+    if program < 8:
+        return "piano"
+    if program < 24:  # chromatic percussion, organ
+        return "electric_piano"
+    if program < 32:
+        return "guitar"
+    if program == 32:
+        return "upright_bass"
+    if program < 40:
+        return "electric_bass"
+    if program < 52:  # strings, ensembles
+        return "strings"
+    if program < 56 or 80 <= program < 104:  # voices, synth leads and pads
+        return "pad"
+    if program < 80:  # brass, reeds, pipes
+        return "strings"
+    return "piano"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pitched", required=True)
@@ -498,6 +525,7 @@ def main():
     ap.add_argument("--tone-max-db", type=float, default=6.0)
     ap.add_argument("--studio-samples", help="스튜디오 샘플 폴더. 빈 값이면 앱 기본 샘플만 쓴다(생략 시 data/raw/samples_src)")
     ap.add_argument("--light-samples", default=str(ROOT / "public" / "samples"), help="앱 기본 샘플 폴더(manifest.json)")
+    ap.add_argument("--sounds", default="", help='트랙별 소리 지정 JSON {"<track index>": "piano"|...|"off"}')
     a = ap.parse_args()
     if a.studio_samples is not None:  # given (even empty): only that folder counts; empty = app samples only
         set_studio_dir(Path(a.studio_samples) if a.studio_samples else Path("/nonexistent"))
@@ -508,61 +536,61 @@ def main():
     vocals = load(a.vocals)
     n = len(vocals)
     pm = pretty_midi.PrettyMIDI(a.pitched)
-    parts, progs = {}, {}
-    for inst in pm.instruments:
+    # Every pitched track gets a sound. The default comes from its GM program (the transcriber's guess,
+    # often wrong: keys can come out as "guitar" or "voice"), and --sounds can override it per track.
+    overrides = json.loads(a.sounds) if a.sounds else {}
+    parts, progs, track_info = {}, {}, []
+    for index, inst in enumerate(pm.instruments):
         if inst.is_drum:
             continue
-        r = "piano" if inst.program < 8 else "guitar" if 24 <= inst.program < 32 else "bass" if 32 <= inst.program < 40 else None
-        if r:
-            parts.setdefault(r, []).extend(inst.notes)
-            if len(inst.notes) > len(progs.get(r, (0, []))[1]):
-                progs[r] = (int(inst.program), inst.notes)
+        sound = overrides.get(str(index)) or default_sound(int(inst.program))
+        track_info.append({"index": index, "name": inst.name, "program": int(inst.program),
+                           "notes": len(inst.notes), "sound": sound})
+        if sound == "off" or sound not in SOUNDS:
+            continue
+        parts.setdefault(sound, []).extend(inst.notes)
+        if len(inst.notes) > len(progs.get(sound, (0, []))[1]):
+            progs[sound] = (int(inst.program), inst.notes)
     progs = {r: v[0] for r, v in progs.items()}
     stems = Path(a.stems) if a.stems else None
-    tone = {}
+    light_root = Path(a.light_samples)
+    tone = {"tracks": track_info}
     tracks = {}
-    if "guitar" in parts:
-        tracks["guitar"] = render_guitar(parts["guitar"], n)
-    if light is not None:
-        if "piano" in parts:
-            name = "electric_piano" if progs["piano"] in (4, 5) else "piano"
-            tracks["piano"] = render_sfz(LightInstrument(light, name), parts["piano"], n)
-            tone["keys"] = {"gm_program": progs["piano"], "choice": f"app:{name}"}
-        if "bass" in parts:
-            name = "upright_bass" if progs["bass"] == 32 else "electric_bass"
-            tracks["bass"] = render_sfz(LightInstrument(light, name), parts["bass"], n)
-            tone["bass"] = {"gm_program": progs["bass"], "choice": f"app:{name}"}
-    elif "piano" in parts:
-        if stems:
-            tgt = load(str(stems / "other.wav"))[:n]
-            scores = {}
-            for k in keys_family(progs["piano"]):
-                p = KEYS_CANDIDATES[k]
-                cand = render_sfz(Sfz(SAMPLES / p), parts["piano"], n)
-                mix = cand * (10 ** (-24 / 20) / rms(cand)) + (tracks["guitar"] * (10 ** (-27 / 20) / rms(tracks["guitar"]))
-                                                               if "guitar" in tracks else 0)
-                scores[k] = timbre_similarity(mix, tgt)
-            best = max(scores, key=scores.get)
-            tone["keys"] = {"gm_program": progs["piano"], "choice": best, "similarity": {k: round(v, 4) for k, v in scores.items()}}
-            tracks["piano"] = render_sfz(Sfz(SAMPLES / KEYS_CANDIDATES[best]), parts["piano"], n)
-        else:
-            tracks["piano"] = render_sfz(Sfz(SAMPLES / KEYS_CANDIDATES[keys_family(progs["piano"])[0]]), parts["piano"], n)
-    if "bass" in parts and light is None:
-        if stems:
-            tgt = load(str(stems / "bass.wav"))[:n]
-            scores = {k: timbre_similarity(render_sfz(Sfz(SAMPLES / BASS_CANDIDATES[k]), parts["bass"], n), tgt)
-                      for k in bass_family(progs["bass"])}
-            best = max(scores, key=scores.get)
-            tone["bass"] = {"gm_program": progs["bass"], "choice": best, "similarity": {k: round(v, 4) for k, v in scores.items()}}
-            tracks["bass"] = render_sfz(Sfz(SAMPLES / BASS_CANDIDATES[best]), parts["bass"], n)
-        else:
-            tracks["bass"] = render_sfz(Sfz(SAMPLES / BASS_CANDIDATES[bass_family(progs["bass"])[0]]), parts["bass"], n)
+    other_target = load(str(stems / "other.wav"))[:n] if stems else None
+    bass_target = load(str(stems / "bass.wav"))[:n] if stems else None
+
+    def pick(candidates, names, notes, target):
+        """Studio pack: the candidate that sounds closest to the original stem (or the first one)."""
+        if target is None or len(names) == 1:
+            return names[0], None
+        scores = {k: timbre_similarity(render_sfz(Sfz(SAMPLES / candidates[k]), notes, n), target) for k in names}
+        return max(scores, key=scores.get), {k: round(v, 4) for k, v in scores.items()}
+
+    for sound, notes in parts.items():
+        if sound == "guitar":
+            tracks[sound] = render_guitar(notes, n)
+        elif sound in ("strings", "pad"):  # only the app set has these
+            tracks[sound] = render_sfz(LightInstrument(light_root, sound), notes, n)
+            tone[sound] = {"choice": f"app:{sound}"}
+        elif light is not None:
+            tracks[sound] = render_sfz(LightInstrument(light, sound), notes, n)
+            tone[sound] = {"choice": f"app:{sound}"}
+        elif sound in ("piano", "electric_piano"):
+            names = ["grand"] if sound == "piano" else ["wurlitzer", "pianet", "cp80"]
+            best, scores = pick(KEYS_CANDIDATES, names, notes, other_target)
+            tone[sound] = {"gm_program": progs[sound], "choice": best, "similarity": scores}
+            tracks[sound] = render_sfz(Sfz(SAMPLES / KEYS_CANDIDATES[best]), notes, n)
+        else:  # electric_bass / upright_bass
+            names = ["double_bass_pizz"] if sound == "upright_bass" else ["fashionbass_clean", "fashionbass"]
+            best, scores = pick(BASS_CANDIDATES, names, notes, bass_target)
+            tone[sound] = {"gm_program": progs[sound], "choice": best, "similarity": scores}
+            tracks[sound] = render_sfz(Sfz(SAMPLES / BASS_CANDIDATES[best]), notes, n)
     dm = pretty_midi.PrettyMIDI(a.drums)
     drum_notes = [x for i in dm.instruments if i.is_drum for x in i.notes]
     tracks["drums"] = render_light_drums(light, drum_notes, n) if light is not None else render_drums(drum_notes, n)
 
     if stems:  # EQ로 소리 성격을 원본 스템 쪽으로(부분 적용)
-        targets = {"bass": "bass.wav", "drums": "drums.wav"}
+        targets = {"electric_bass": "bass.wav", "upright_bass": "bass.wav", "drums": "drums.wav"}
         def gap(x, t):  # 장기 평균 스펙트럼 차이(dB, 60 Hz~10 kHz 평균 절댓값, 레벨 무관)
             d = ltas_db(t) - ltas_db(x)
             w = (THIRD_OCT > 60) & (THIRD_OCT < 10000)
@@ -575,7 +603,7 @@ def main():
                 tracks[r], g = match_eq(tracks[r], tgt, a.tone_strength, a.tone_max_db)
                 tone.setdefault(r, {}).update(eq_db=np.round(g, 1).tolist(), spectral_gap_db=[g0, gap(tracks[r], tgt)])
         # 건반+기타는 같은 'other' 스템을 공유하므로 둘의 합으로 곡선 하나를 구해 둘 다에 적용
-        keys_gtr = [r for r in ("piano", "guitar") if r in tracks]
+        keys_gtr = [r for r in ("piano", "electric_piano", "guitar", "strings", "pad") if r in tracks]
         if keys_gtr:
             tgt = load(str(stems / "other.wav"))[:n]
             summ = sum(tracks[r] for r in keys_gtr)
@@ -588,14 +616,18 @@ def main():
         (out / "tone_report.json").write_text(json.dumps(tone, indent=1))
 
     # 트랙 밸런스: 원본 스템이 아니라 고정 믹스 레벨(dBFS RMS 목표)로 맞춘다
-    target_db = {"drums": -20, "bass": -21, "piano": -24, "guitar": -27}
-    pans = {"drums": 0.0, "bass": 0.0, "piano": -0.25, "guitar": 0.3}
+    target_db = {"drums": -20, "electric_bass": -21, "upright_bass": -21, "piano": -24, "electric_piano": -24,
+                 "guitar": -27, "strings": -27, "pad": -28}
+    pans = {"drums": 0.0, "electric_bass": 0.0, "upright_bass": 0.0, "piano": -0.25, "electric_piano": -0.2,
+            "guitar": 0.3, "strings": 0.2, "pad": -0.1}
+    wets = {"drums": 0.12, "electric_bass": 0.0, "upright_bass": 0.05, "piano": 0.25, "electric_piano": 0.2,
+            "guitar": 0.2, "strings": 0.3, "pad": 0.3}
     ir = reverb_ir()
     bus = np.zeros((n, 2), np.float32)
     for name, x in tracks.items():
         x = x * (10 ** (target_db[name] / 20) / rms(x))
         x = pan(x, pans[name])
-        x = add_reverb(x, {"drums": 0.12, "bass": 0.0, "piano": 0.25, "guitar": 0.2}[name], ir)
+        x = add_reverb(x, wets[name], ir)
         sf.write(out / f"{name}.wav", x, SR)
         bus += x
 
@@ -613,8 +645,9 @@ def main():
     mix = np.tanh(mix * 1.1) / 1.1
     mix = mix / max(1.0, float(np.abs(mix).max()) / 0.98)
     sf.write(out / "studio_mix.wav", mix, SR)
-    print(json.dumps({"tracks": list(tracks), "seconds": round(n / SR, 1), "out": str(out / "studio_mix.wav"),
-                      "samples": "app" if light is not None else "studio"}))
+    (out / "tone_report.json").write_text(json.dumps(tone, indent=1))
+    print(json.dumps({"tracks": list(tracks), "parts": track_info, "seconds": round(n / SR, 1),
+                      "out": str(out / "studio_mix.wav"), "samples": "app" if light is not None else "studio"}))
 
 
 if __name__ == "__main__":

@@ -10,8 +10,10 @@ import {
   desktopAssetUrl,
   runDesktopInstallSamples,
   runDesktopStudioFromStems,
+  runDesktopStudioRerender,
   runDesktopTranscription,
   type DesktopStudioResult,
+  type StudioPart,
 } from "./lib/desktop-backend";
 
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000").replace(/\/$/, "");
@@ -33,6 +35,34 @@ type StudioView = {
   samples: "app" | "studio";
   start: number;
   duration: number | null;
+  parts: StudioPart[];
+  /** Where to re-render: the desktop job folder or the web studio job id. */
+  job: { kind: "desktop"; dir: string } | { kind: "web"; id: string };
+};
+
+const SOUND_KEYS = ["piano", "electric_piano", "guitar", "electric_bass", "upright_bass", "strings", "pad", "off"] as const;
+
+const SOUND_LABELS: Record<"en" | "ko", Record<(typeof SOUND_KEYS)[number], string>> = {
+  en: {
+    piano: "Grand piano",
+    electric_piano: "Electric piano",
+    guitar: "Guitar",
+    electric_bass: "Electric bass",
+    upright_bass: "Upright bass",
+    strings: "Strings",
+    pad: "Pad",
+    off: "Off",
+  },
+  ko: {
+    piano: "그랜드 피아노",
+    electric_piano: "일렉 피아노",
+    guitar: "기타",
+    electric_bass: "일렉 베이스",
+    upright_bass: "콘트라베이스",
+    strings: "현악",
+    pad: "패드",
+    off: "끄기",
+  },
 };
 
 const COPY = {
@@ -62,6 +92,13 @@ const COPY = {
     failed: "That didn't work.",
     previewLabel: (from: string, to: string) => `Preview ${from}–${to}`,
     fullLabel: "Whole song",
+    soundsTitle: "Sound for each track",
+    soundsHint: "Instrument names are the model's guess and are often wrong. Pick what you hear.",
+    track: (n: number) => `Track ${n}`,
+    guess: "guess",
+    notes: (n: number) => `${n} notes`,
+    rerender: "Make it again with these sounds",
+    rerendering: "Playing it again...",
   },
   ko: {
     heading: "이 곡으로 더 하기",
@@ -89,6 +126,13 @@ const COPY = {
     failed: "실패했어요.",
     previewLabel: (from: string, to: string) => `미리보기 ${from}–${to}`,
     fullLabel: "전곡",
+    soundsTitle: "트랙별 소리",
+    soundsHint: "악기 이름은 모델의 추정이라 자주 틀려요. 들리는 대로 골라 주세요.",
+    track: (n: number) => `트랙 ${n}`,
+    guess: "추정",
+    notes: (n: number) => `노트 ${n}개`,
+    rerender: "이 소리로 다시 만들기",
+    rerendering: "다시 연주하는 중...",
   },
 };
 
@@ -154,6 +198,8 @@ function fromDesktop(result: DesktopStudioResult): StudioView {
     samples: result.samples,
     start: result.start,
     duration: result.duration,
+    parts: result.parts ?? [],
+    job: { kind: "desktop", dir: result.jobDir },
   };
 }
 
@@ -169,6 +215,8 @@ type WebStudioResult = {
   samples: "app" | "studio";
   start: number;
   duration: number | null;
+  parts?: StudioPart[];
+  studioJobId: string;
 };
 
 function fromWeb(result: WebStudioResult): StudioView {
@@ -184,6 +232,8 @@ function fromWeb(result: WebStudioResult): StudioView {
     samples: result.samples,
     start: result.start,
     duration: result.duration,
+    parts: result.parts ?? [],
+    job: { kind: "web", id: result.studioJobId },
   };
 }
 
@@ -220,6 +270,8 @@ export function StudioNextSteps({
     done: false,
     error: "",
   });
+  const [sounds, setSounds] = useState<Record<string, string>>({});
+  const [rerender, setRerender] = useState<{ busy: boolean; error: string }>({ busy: false, error: "" });
   const mediaRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
   const resumeRef = useRef<{ time: number; play: boolean } | null>(null);
 
@@ -277,10 +329,39 @@ export function StudioNextSteps({
       }
       resumeRef.current = null;
       setListening("studio");
+      setSounds(Object.fromEntries(view.parts.map((part) => [String(part.index), part.sound])));
       setResult(view);
       setStudio({ busy: false, progress: 100, status: "", error: "" });
     } catch (reason) {
       setStudio({ busy: false, progress: 0, status: "", error: reason instanceof Error ? reason.message : String(reason) });
+    }
+  }
+
+  async function playAgainWithSounds() {
+    if (!result || rerender.busy) return;
+    setRerender({ busy: true, error: "" });
+    const media = mediaRef.current;
+    const resume = media ? { time: media.currentTime, play: !media.paused } : null;
+    try {
+      let view: StudioView;
+      if (result.job.kind === "desktop") {
+        view = fromDesktop(await runDesktopStudioRerender(result.job.dir, sounds));
+      } else {
+        const form = new FormData();
+        form.append("sounds", JSON.stringify(sounds));
+        view = fromWeb(await runWebJob<WebStudioResult>(`/api/studio/${result.job.id}/rerender`, form, () => {}));
+      }
+      // Same file names after a re-render: a query string makes the player load the new sound.
+      if (result.job.kind === "desktop") {
+        const bust = `?v=${Date.now()}`;
+        view = { ...view, studioUrl: view.studioUrl + bust, audioUrl: view.audioUrl + bust };
+      }
+      resumeRef.current = resume;
+      setListening("studio");
+      setResult(view);
+      setRerender({ busy: false, error: "" });
+    } catch (reason) {
+      setRerender({ busy: false, error: reason instanceof Error ? reason.message : String(reason) });
     }
   }
 
@@ -384,6 +465,36 @@ export function StudioNextSteps({
             </div>
             <small>{copy.abHint}</small>
           </div>
+          {result.parts.length > 0 && (
+            <div className="next-step-sounds">
+              <p className="next-step-title">{copy.soundsTitle}</p>
+              <p className="next-step-hint">{copy.soundsHint}</p>
+              {result.parts.map((part, order) => (
+                <label key={part.index} className="next-step-sound-row">
+                  <span>
+                    {copy.track(order + 1)}{" "}
+                    <small>
+                      {copy.guess}: {part.name} · {copy.notes(part.notes)}
+                    </small>
+                  </span>
+                  <select
+                    value={sounds[String(part.index)] ?? part.sound}
+                    onChange={(event) => setSounds((current) => ({ ...current, [String(part.index)]: event.target.value }))}
+                  >
+                    {SOUND_KEYS.map((key) => (
+                      <option key={key} value={key}>
+                        {SOUND_LABELS[language][key]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+              <button onClick={() => void playAgainWithSounds()} disabled={rerender.busy}>
+                {rerender.busy ? copy.rerendering : copy.rerender}
+              </button>
+              {rerender.error && <p className="next-step-error">{copy.failed} {rerender.error}</p>}
+            </div>
+          )}
           <div className="next-step-links">
             {result.isVideo && (
               <a href={result.studioUrl} download={result.videoFileName}>

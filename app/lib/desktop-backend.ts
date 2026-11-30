@@ -111,8 +111,14 @@ export function runDesktopSeparation(file: File, onProgress?: DesktopProgressHan
   return runTrackedJob<DesktopSeparationResult>(() => startRawJob("separate", file), onProgress);
 }
 
+/** One pitched track of the band MIDI and the sound it was played with. */
+export type StudioPart = { index: number; name: string; program: number; notes: number; sound: string };
+
 export type DesktopStudioResult = {
   mode: "studio";
+  /** The studio job folder (for playing it again with other sounds). */
+  jobDir: string;
+  parts: StudioPart[];
   audioPath: string;
   audioFileName: string;
   videoPath?: string;
@@ -146,6 +152,18 @@ export function runDesktopStudioFromStems(
         start: options.start ?? null,
         duration: options.duration ?? null,
       }),
+    onProgress
+  );
+}
+
+/** Play an earlier studio version again with other sounds per track (takes seconds). */
+export function runDesktopStudioRerender(
+  jobDir: string,
+  sounds: Record<string, string>,
+  onProgress?: DesktopProgressHandler
+) {
+  return runTrackedJob<DesktopStudioResult>(
+    () => invoke<string>("start_studio_rerender", { jobDir, sounds: JSON.stringify(sounds) }),
     onProgress
   );
 }

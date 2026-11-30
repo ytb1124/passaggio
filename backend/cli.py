@@ -119,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
     studio_parser.add_argument("--start", type=float, default=0.0, help="start of the part to make (seconds)")
     studio_parser.add_argument("--duration", type=float, default=None, help="length of the part (seconds); all if omitted")
 
+    rerender_parser = subparsers.add_parser(
+        "studio-rerender", help="Play an earlier studio version again with other sounds per track"
+    )
+    rerender_parser.add_argument("--job-dir", required=True, type=Path)
+    rerender_parser.add_argument("--sounds", default="{}", help='JSON {"<track index>": "piano"|...|"off"}')
+
     install_parser = subparsers.add_parser("install-samples", help="Download and unpack the studio sample pack")
     install_parser.add_argument("--url", default=None)
 
@@ -135,6 +141,9 @@ def build_parser() -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "install-samples":
         return pipeline.install_studio_samples(progress=progress_event, url=args.url)
+    if args.command == "studio-rerender":
+        return pipeline.studio_rerender(args.job_dir.expanduser().resolve(), json.loads(args.sounds or "{}"),
+                                        progress=progress_event)
     input_audio = args.input.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
 
@@ -177,7 +186,7 @@ def main() -> int:
                     "device": result.get("device"),
                 }
             )
-        elif args.command in ("studio", "install-samples"):
+        elif args.command in ("studio", "studio-rerender", "install-samples"):
             emit({"type": "completed", **result})
         else:
             completed = {

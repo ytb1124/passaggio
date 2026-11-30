@@ -498,6 +498,12 @@ def transcribe(
     if not input_audio.exists():
         raise FileNotFoundError(f"Input audio does not exist: {input_audio}")
 
+    if input_audio.suffix.lower() in VIDEO_SUFFIXES:  # a video: transcribe its soundtrack
+        _emit(progress, 5, "Reading the audio from the video...")
+        soundtrack = output_dir / "source_audio.wav"
+        _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_audio), "-vn", "-ac", "2", "-ar", "44100", str(soundtrack)])
+        input_audio = soundtrack
+
     backend = resolve_backend(mode, backend)
     if mode == "piano":
         result = run_piano_mode(input_audio, output_dir, progress)
@@ -591,6 +597,11 @@ def separate(
         raise FileNotFoundError(f"Input audio does not exist: {input_audio}")
 
     _emit(progress, 10, "Uploaded audio.")
+    if input_audio.suffix.lower() in VIDEO_SUFFIXES:  # a video: separate its soundtrack
+        _emit(progress, 15, "Reading the audio from the video...")
+        soundtrack = output_dir / "source_audio.wav"
+        _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_audio), "-vn", "-ac", "2", "-ar", "44100", str(soundtrack)])
+        input_audio = soundtrack
     _emit(progress, 25, "Running HT-Demucs stem separation...")
     device = os.environ.get("DEMUCS_DEVICE", "cpu")
     completed = _run(
@@ -658,30 +669,53 @@ def studio(
     input_media: Path,
     output_dir: Path,
     progress: ProgressCallback | None = None,
+    stems_dir: Path | None = None,
+    start: float = 0.0,
+    duration: float | None = None,
 ) -> dict:
     """Demo: fancam (video or audio) -> studio version. Separate, transcribe the band with dettato,
     drums with ADTOF, play it back with samples and put the original vocals on top.
 
     Uses the studio sample pack when it is installed, otherwise the app's own editor samples.
-    Independent of the four transcription modes; it changes none of them."""
+    Independent of the four transcription modes; it changes none of them.
+
+    stems_dir: stems from an earlier separate() of the same file (vocals/bass/other/drums.wav),
+    reused instead of separating again. start/duration: make only that part (a quick preview).
+    Also writes the same part of the original (original.mp4 or mix.wav) so the two can be compared."""
     output_dir.mkdir(parents=True, exist_ok=True)
     input_media = input_media.resolve()
     if not input_media.exists():
         raise FileNotFoundError(f"Input does not exist: {input_media}")
     is_video = input_media.suffix.lower() in VIDEO_SUFFIXES
 
-    _emit(progress, 3, "Reading the audio...")
-    mix = output_dir / "mix.wav"
-    _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_media), "-vn", "-ac", "2", "-ar", "44100", str(mix)])
-
-    _emit(progress, 8, "Separating vocals and instruments...")
-    sep_dir = output_dir / "sep"
-    stems = separate(mix, sep_dir, progress=None)["stems"]
-    for needed in ("vocals", "bass", "other", "drums"):
-        if needed not in stems:
-            raise RuntimeError(f"Separation did not produce a {needed} stem.")
     import numpy as np
     import soundfile as sf
+
+    start = max(0.0, float(start or 0.0))
+    window = ["-ss", f"{start:.3f}"] + (["-t", f"{float(duration):.3f}"] if duration else [])
+    _emit(progress, 3, "Reading the audio...")
+    mix = output_dir / "mix.wav"
+    _run([_ffmpeg(), "-v", "error", "-y", *window, "-i", str(input_media), "-vn", "-ac", "2", "-ar", "44100", str(mix)])
+
+    sep_dir = output_dir / "sep"
+    names = ("vocals", "bass", "other", "drums")
+    if stems_dir is not None and all((Path(stems_dir) / f"{name}.wav").exists() for name in names):
+        _emit(progress, 8, "Using the separated tracks...")
+        sep_dir.mkdir(parents=True, exist_ok=True)
+        stems = {}
+        for name in names:
+            info = sf.info(str(Path(stems_dir) / f"{name}.wav"))
+            first = int(round(start * info.samplerate))
+            frames = int(round(float(duration) * info.samplerate)) if duration else -1
+            audio, rate = sf.read(str(Path(stems_dir) / f"{name}.wav"), start=first, frames=frames, dtype="float32", always_2d=True)
+            stems[name] = str(sep_dir / f"{name}.wav")
+            sf.write(stems[name], audio, rate)
+    else:
+        _emit(progress, 8, "Separating vocals and instruments...")
+        stems = separate(mix, sep_dir, progress=None)["stems"]
+    for needed in names:
+        if needed not in stems:
+            raise RuntimeError(f"Separation did not produce a {needed} stem.")
 
     parts = [sf.read(stems[name], dtype="float32", always_2d=True) for name in ("bass", "other", "drums")]
     length = min(len(x) for x, _ in parts)
@@ -731,12 +765,67 @@ def studio(
         "samples": info.get("samples", "app"),
         "demo": True,
     }
+    result.update({"start": round(start, 3), "duration": round(float(duration), 3) if duration else None,
+                   "originalAudioPath": str(mix.resolve())})
     if is_video:
-        _emit(progress, 95, "Putting the new sound on the video...")
+        _emit(progress, 93, "Putting the new sound on the video...")
+        original = output_dir / "original.mp4"
+        if start > 0 or duration:  # cut the same part, re-encoded so it starts exactly there
+            _run([_ffmpeg(), "-v", "error", "-y", *window, "-i", str(input_media), "-c:v", "libx264", "-preset", "veryfast",
+                  "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(original)])
+        else:
+            _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_media), "-c", "copy", "-movflags", "+faststart", str(original)])
         video = output_dir / "studio_version.mp4"
-        _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_media), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
+        _run([_ffmpeg(), "-v", "error", "-y", "-i", str(original), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
               "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest", "-movflags", "+faststart", str(video)])
         result["videoPath"] = str(video.resolve())
         result["videoFileName"] = video.name
+        result["originalVideoPath"] = str(original.resolve())
     _emit(progress, 100, "Done.")
     return result
+
+
+STUDIO_SAMPLES_URL = "https://github.com/ytb1124/passaggio/releases/download/v0.4.0/passaggio-studio-samples-1.zip"
+
+
+def studio_samples_install_dir() -> Path:
+    configured = os.environ.get("PASSAGGIO_STUDIO_SAMPLES")
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / "Library" / "Application Support" / "Passaggio" / "studio-samples"
+
+
+def install_studio_samples(progress: ProgressCallback | None = None, url: str | None = None) -> dict:
+    """Download and unpack the studio sample pack (about 1 GB) where studio_samples_dir() looks."""
+    import urllib.request
+    import zipfile
+
+    url = url or os.environ.get("PASSAGGIO_STUDIO_SAMPLES_URL") or STUDIO_SAMPLES_URL
+    dest = studio_samples_install_dir()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    archive = dest.parent / "studio-samples-download.zip"
+    _emit(progress, 1, "Downloading the studio samples...")
+    with urllib.request.urlopen(url) as response, archive.open("wb") as out:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = response.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if total:
+                _emit(progress, min(85, int(done / total * 85)), "Downloading the studio samples...")
+    _emit(progress, 88, "Unpacking...")
+    staging = dest.parent / "studio-samples-unpacking"
+    shutil.rmtree(staging, ignore_errors=True)
+    with zipfile.ZipFile(archive) as pack:
+        pack.extractall(staging)
+    if not (staging / "salamander_v3").exists():
+        raise RuntimeError("The downloaded sample pack is not complete.")
+    if dest.exists():
+        shutil.rmtree(dest)
+    staging.rename(dest)
+    archive.unlink(missing_ok=True)
+    _emit(progress, 100, "Done.")
+    return {"mode": "install-samples", "path": str(dest), "installed": True}

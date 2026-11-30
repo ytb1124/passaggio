@@ -115,6 +115,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     studio_parser.add_argument("--input", required=True, type=Path)
     studio_parser.add_argument("--output-dir", required=True, type=Path)
+    studio_parser.add_argument("--stems-dir", type=Path, help="stems from an earlier separate of the same file")
+    studio_parser.add_argument("--start", type=float, default=0.0, help="start of the part to make (seconds)")
+    studio_parser.add_argument("--duration", type=float, default=None, help="length of the part (seconds); all if omitted")
+
+    install_parser = subparsers.add_parser("install-samples", help="Download and unpack the studio sample pack")
+    install_parser.add_argument("--url", default=None)
 
     separate_parser = subparsers.add_parser(
         "separate", help="Separate audio into Demucs stems"
@@ -127,6 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command == "install-samples":
+        return pipeline.install_studio_samples(progress=progress_event, url=args.url)
     input_audio = args.input.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
 
@@ -143,7 +151,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     if args.command == "studio":
-        return pipeline.studio(input_media=input_audio, output_dir=output_dir, progress=progress_event)
+        return pipeline.studio(input_media=input_audio, output_dir=output_dir, progress=progress_event,
+                               stems_dir=args.stems_dir, start=args.start, duration=args.duration)
 
     return pipeline.separate(
         input_audio=input_audio,
@@ -163,11 +172,12 @@ def main() -> int:
                     "type": "completed",
                     "mode": "separate",
                     "stems": result["stems"],
+                    "inputPath": str(args.input.expanduser().resolve()),
                     "model": result.get("model"),
                     "device": result.get("device"),
                 }
             )
-        elif args.command == "studio":
+        elif args.command in ("studio", "install-samples"):
             emit({"type": "completed", **result})
         else:
             completed = {

@@ -1,8 +1,8 @@
 # Passaggio
 
-An audio-to-MIDI workspace for turning recorded musical ideas into editable performance material.
+Passaggio turns a recording into MIDI notes you can edit. You upload audio, it separates the instruments and transcribes them, and the result opens in a piano roll where you can fix notes, listen back, and export the MIDI to a DAW or notation program.
 
-Passaggio combines automatic music transcription, stem separation, MIDI editing, and browser playback in one workflow. The browser interface runs as a Next.js application; the processing layer is a FastAPI service that calls specialist transcription models. The same processing pipeline can be packaged as a local Tauri desktop application for offline-oriented work.
+The interface is a Next.js app. The processing runs in a FastAPI service that calls a different transcription model for each instrument. The same pipeline can also be packaged as a Tauri desktop app that runs entirely on your own computer.
 
 ## What it does
 
@@ -139,9 +139,9 @@ Every candidate, its confidence interval, the comparison with published results,
 
 ## Design decisions
 
-Piano mode uses Transkun because the current workflow preserves piano sustain and timing more reliably than the general-purpose path. General mode remains based on Basic Pitch, while bass and drum paths add instrument-specific processing. These paths are intentionally separate so that a change to one instrument does not silently change the others. Piano output is locked by a regression check: a fixed 30-second fixture must produce a MIDI file with an unchanged SHA-256.
+Piano mode uses Transkun because, in my tests, it kept piano sustain and timing better than the general-purpose path. General mode remains based on Basic Pitch, while bass and drum paths add instrument-specific processing. These paths are intentionally separate so that a change to one instrument does not silently change the others. Piano output is locked by a regression check: a fixed 30-second fixture must produce a MIDI file with an unchanged SHA-256.
 
-The editor is deliberately usable after transcription: a generated MIDI file is loaded into the piano roll, where notes can be inspected, corrected, auditioned, and exported. This keeps the system assistive rather than treating the first model output as a finished arrangement.
+Model output always has mistakes, so the generated MIDI opens straight in the piano roll. The idea is that you check and correct the notes yourself before exporting, and treat the transcription as a first draft.
 
 ## Current scope
 

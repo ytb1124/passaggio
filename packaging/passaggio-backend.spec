@@ -110,6 +110,18 @@ if refs_main.exists():
         )
     )
 
+# HT-Demucs 6-stem (guitar/piano/other split) for the studio version's extra-part step (2026-12-01).
+demucs6_cache = Path.home() / ".cache/huggingface/hub/models--adefossez--HTDemucs-6s"
+demucs6_snapshot = "3c5ee475be622df764938de97e4281a7b07ffa58"
+demucs6_dir = demucs6_cache / "snapshots" / demucs6_snapshot
+demucs6_files = [demucs6_dir / "htdemucs_6s.yaml", demucs6_dir / "5c90dfd2.safetensors"]
+if not all(path.exists() for path in demucs6_files):
+    raise SystemExit(f"Bundled HT-Demucs 6s cache is incomplete. Build requires {demucs6_dir}.")
+for source in demucs6_files:
+    datas.append((str(source), f"models/huggingface/hub/models--adefossez--HTDemucs-6s/snapshots/{demucs6_snapshot}"))
+if (demucs6_cache / "refs" / "main").exists():
+    datas.append((str(demucs6_cache / "refs" / "main"), "models/huggingface/hub/models--adefossez--HTDemucs-6s/refs"))
+
 # Avoid duplicate entries introduced by collect_all + collect_submodules.
 datas = list(dict.fromkeys(datas))
 binaries = list(dict.fromkeys(binaries))

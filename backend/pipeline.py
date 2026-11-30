@@ -730,6 +730,7 @@ def studio(
     pitched = output_dir / "band_dettato.mid"
     _run([*dettato, str(accomp), str(pitched), "--device", os.environ.get("DETTATO_DEVICE", "auto")])
     pitched = _add_missing_bass(pitched, Path(stems["bass"]), output_dir, progress)
+    pitched = _add_extra_parts(pitched, mix, output_dir, progress)
 
     _emit(progress, 60, "Transcribing the drums...")
     adtof = _try_adtof(Path(stems["drums"]), output_dir, None)
@@ -822,6 +823,67 @@ def _default_sounds(pitched: Path, vocals_stem: Path) -> dict:
         return {}
     band = pretty_midi.PrettyMIDI(str(pitched))
     return {str(i): "off" for i, inst in enumerate(band.instruments) if not inst.is_drum and 52 <= inst.program <= 54}
+
+
+def _stem_is_playing(path: Path, floor_db: float = -40.0, share: float = 0.3) -> bool:
+    import numpy as np
+    import soundfile as sf
+
+    audio, rate = sf.read(str(path), dtype="float32", always_2d=True)
+    mono = audio.mean(1)
+    hop = rate // 2
+    levels = [20 * np.log10(np.sqrt(np.mean(mono[i:i + hop] ** 2)) + 1e-9) for i in range(0, len(mono) - hop, hop)]
+    return bool(levels) and float(np.mean(np.array(levels) > floor_db)) >= share
+
+
+def _add_extra_parts(pitched: Path, mix: Path, output_dir: Path, progress: ProgressCallback | None) -> Path:
+    """Parts the 4-stem path misses: with 4 stems a second guitar, synth or keys sits in the same
+    "other" stem as the main guitar and dettato keeps only one of them. HT-Demucs 6s splits
+    guitar / piano / other; dettato on the 6s "other" and "piano" stems finds those parts. Notes
+    already in the band (same pitch, start within 60 ms) are dropped so nothing plays twice; a part
+    is added when 20+ new notes remain. (2026-12-01, chosen by listening on three live videos:
+    a second guitar and a synth lead that were missing.)"""
+    import numpy as np
+    import pretty_midi
+
+    dettato = _dettato_cmd()
+    if dettato is None:
+        return pitched
+    sep6 = output_dir / "sep6"
+    try:
+        _emit(progress, 52, "Looking for more parts...")
+        _run(_script_cmd(DEMUCS_SCRIPT_PATH, str(mix), str(sep6), "--model", "htdemucs_6s",
+                         "--device", os.environ.get("DEMUCS_DEVICE", "cpu")))
+        band = pretty_midi.PrettyMIDI(str(pitched))
+        existing = [(np.array([n.start for n in i.notes]), np.array([n.pitch for n in i.notes]))
+                    for i in band.instruments if not i.is_drum and i.notes]
+        added = 0
+        for stem in ("other", "piano"):
+            path = sep6 / f"{stem}.wav"
+            if not path.exists() or not _stem_is_playing(path, floor_db=-45.0, share=0.15):  # parts that come in later count
+                continue
+            out = output_dir / f"extra_{stem}.mid"
+            _run([*dettato, str(path), str(out), "--device", os.environ.get("DETTATO_DEVICE", "auto")])
+            for inst in pretty_midi.PrettyMIDI(str(out)).instruments:
+                if inst.is_drum:
+                    continue
+                new = [n for n in inst.notes
+                       if not any(np.any((np.abs(st - n.start) < 0.06) & (pc == n.pitch)) for st, pc in existing)]
+                if len(new) < 20:
+                    continue
+                inst.notes = new
+                inst.name = f"{inst.name} (extra part)"
+                band.instruments.append(inst)
+                existing.append((np.array([n.start for n in new]), np.array([n.pitch for n in new])))
+                added += 1
+        if not added:
+            return pitched
+        merged = output_dir / "band_extra.mid"
+        band.write(str(merged))
+        return merged
+    except (subprocess.CalledProcessError, OSError, ValueError) as error:
+        print(f"Extra parts failed ({error}); keeping the band as transcribed.", file=sys.stderr)
+        return pitched
 
 
 def _add_missing_bass(pitched: Path, bass_stem: Path, output_dir: Path, progress: ProgressCallback | None) -> Path:

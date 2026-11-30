@@ -108,12 +108,33 @@ def quantize_times(starts: np.ndarray, beats: np.ndarray, q: float, subdiv: int 
     return np.where(inside, starts + q * (near - starts), starts)
 
 
+def fill_gaps(beats: np.ndarray, window: int = 9) -> np.ndarray:
+    """Insert beats the tracker skipped (an interval close to 2x, 3x... the local beat length).
+
+    Without this, one missed beat shifts every later bar line by a beat. Checked on slakh_train (2026-11-30).
+    """
+    beats = np.asarray(beats, float)
+    if len(beats) < 3:
+        return beats
+    ibi = np.diff(beats)
+    out = [beats[0]]
+    for i, interval in enumerate(ibi):
+        lo, hi = max(0, i - window // 2), min(len(ibi), i + window // 2 + 1)
+        local = float(np.median(ibi[lo:hi]))
+        ratio = interval / local if local > 0 else 1.0
+        k = int(round(ratio))
+        if k >= 2 and abs(ratio - k) < 0.25:
+            out.extend(beats[i] + interval * np.arange(1, k) / k)
+        out.append(beats[i + 1])
+    return np.asarray(out)
+
+
 def apply_grid(midi_in: str, midi_out: str, beats, downbeats, quantize: float = 0.0, subdiv: int = 4) -> dict:
     """MIDI를 템포 맵이 있는 파일로 다시 쓴다. 노트·벤드·CC의 초 단위 시각은 q=0이면 그대로다."""
     import mido
     import pretty_midi
 
-    beats = np.asarray(sorted(beats), float)
+    beats = fill_gaps(np.asarray(sorted(beats), float))
     downbeats = np.asarray(sorted(downbeats), float)
     if len(beats) < 2:
         raise ValueError("beat grid needs at least two beats")

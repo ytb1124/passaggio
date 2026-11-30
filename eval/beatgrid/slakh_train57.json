@@ -1,0 +1,344 @@
+[
+ {
+  "song": "Track00001",
+  "added": 0,
+  "before": 0.563,
+  "after": 0.563
+ },
+ {
+  "song": "Track00002",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00003",
+  "added": 0,
+  "before": 0.566,
+  "after": 0.566
+ },
+ {
+  "song": "Track00004",
+  "added": 0,
+  "before": 0.909,
+  "after": 0.909
+ },
+ {
+  "song": "Track00005",
+  "added": 0,
+  "before": 0.991,
+  "after": 0.991
+ },
+ {
+  "song": "Track00006",
+  "added": 0,
+  "before": 0.753,
+  "after": 0.753
+ },
+ {
+  "song": "Track00007",
+  "added": 0,
+  "before": 0.995,
+  "after": 0.995
+ },
+ {
+  "song": "Track00008",
+  "added": 0,
+  "before": 0.912,
+  "after": 0.912
+ },
+ {
+  "song": "Track00010",
+  "added": 0,
+  "before": 0.995,
+  "after": 0.995
+ },
+ {
+  "song": "Track00011",
+  "added": 0,
+  "before": 0.859,
+  "after": 0.859
+ },
+ {
+  "song": "Track00012",
+  "added": 0,
+  "before": 0.876,
+  "after": 0.876
+ },
+ {
+  "song": "Track00013",
+  "added": 0,
+  "before": 0.976,
+  "after": 0.976
+ },
+ {
+  "song": "Track00014",
+  "added": 0,
+  "before": 0.565,
+  "after": 0.565
+ },
+ {
+  "song": "Track00015",
+  "added": 0,
+  "before": 0.771,
+  "after": 0.771
+ },
+ {
+  "song": "Track00016",
+  "added": 0,
+  "before": 0.771,
+  "after": 0.771
+ },
+ {
+  "song": "Track00017",
+  "added": 0,
+  "before": 0.899,
+  "after": 0.899
+ },
+ {
+  "song": "Track00019",
+  "added": 0,
+  "before": 0.371,
+  "after": 0.371
+ },
+ {
+  "song": "Track00020",
+  "added": 17,
+  "before": 0.693,
+  "after": 0.693
+ },
+ {
+  "song": "Track00021",
+  "added": 0,
+  "before": 0.996,
+  "after": 0.996
+ },
+ {
+  "song": "Track00023",
+  "added": 0,
+  "before": 0.731,
+  "after": 0.731
+ },
+ {
+  "song": "Track00024",
+  "added": 0,
+  "before": 0.938,
+  "after": 0.938
+ },
+ {
+  "song": "Track00025",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00028",
+  "added": 6,
+  "before": 0.612,
+  "after": 0.612
+ },
+ {
+  "song": "Track00029",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00030",
+  "added": 0,
+  "before": 0.824,
+  "after": 0.824
+ },
+ {
+  "song": "Track00031",
+  "added": 0,
+  "before": 0.347,
+  "after": 0.347
+ },
+ {
+  "song": "Track00032",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00033",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00034",
+  "added": 0,
+  "before": 0.38,
+  "after": 0.38
+ },
+ {
+  "song": "Track00035",
+  "added": 0,
+  "before": 0.958,
+  "after": 0.958
+ },
+ {
+  "song": "Track00036",
+  "added": 0,
+  "before": 0.752,
+  "after": 0.752
+ },
+ {
+  "song": "Track00037",
+  "added": 0,
+  "before": 0.672,
+  "after": 0.672
+ },
+ {
+  "song": "Track00038",
+  "added": 0,
+  "before": 0.798,
+  "after": 0.798
+ },
+ {
+  "song": "Track00039",
+  "added": 0,
+  "before": 0.993,
+  "after": 0.993
+ },
+ {
+  "song": "Track00040",
+  "added": 0,
+  "before": 0.944,
+  "after": 0.944
+ },
+ {
+  "song": "Track00041",
+  "added": 0,
+  "before": 0.757,
+  "after": 0.757
+ },
+ {
+  "song": "Track00043",
+  "added": 0,
+  "before": 0.972,
+  "after": 0.972
+ },
+ {
+  "song": "Track00044",
+  "added": 0,
+  "before": 0.952,
+  "after": 0.952
+ },
+ {
+  "song": "Track00045",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00046",
+  "added": 0,
+  "before": 0.337,
+  "after": 0.337
+ },
+ {
+  "song": "Track00047",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00048",
+  "added": 0,
+  "before": 0.915,
+  "after": 0.915
+ },
+ {
+  "song": "Track00050",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00051",
+  "added": 0,
+  "before": 0.991,
+  "after": 0.991
+ },
+ {
+  "song": "Track00052",
+  "added": 0,
+  "before": 0.793,
+  "after": 0.793
+ },
+ {
+  "song": "Track00053",
+  "added": 0,
+  "before": 0.324,
+  "after": 0.324
+ },
+ {
+  "song": "Track00055",
+  "added": 0,
+  "before": 0.988,
+  "after": 0.988
+ },
+ {
+  "song": "Track00056",
+  "added": 0,
+  "before": 0.684,
+  "after": 0.684
+ },
+ {
+  "song": "Track00057",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00058",
+  "added": 0,
+  "before": 0.976,
+  "after": 0.976
+ },
+ {
+  "song": "Track00060",
+  "added": 10,
+  "before": 0.979,
+  "after": 0.979
+ },
+ {
+  "song": "Track00062",
+  "added": 0,
+  "before": 0.964,
+  "after": 0.964
+ },
+ {
+  "song": "Track00063",
+  "added": 0,
+  "before": 1.0,
+  "after": 1.0
+ },
+ {
+  "song": "Track00065",
+  "added": 0,
+  "before": 0.512,
+  "after": 0.512
+ },
+ {
+  "song": "Track00066",
+  "added": 0,
+  "before": 0.813,
+  "after": 0.813
+ },
+ {
+  "song": "Track00067",
+  "added": 0,
+  "before": 0.647,
+  "after": 0.647
+ },
+ {
+  "song": "Track00069",
+  "added": 0,
+  "before": 0.616,
+  "after": 0.616
+ }
+]

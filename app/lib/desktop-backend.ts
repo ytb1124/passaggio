@@ -29,6 +29,8 @@ export type DesktopTranscriptionResult = {
 
 export type DesktopSeparationResult = {
   stems: Record<string, string>;
+  /** The uploaded file inside the job folder (reused by the studio version). */
+  inputPath?: string;
   model?: string;
   device?: string;
   mode: "separate";
@@ -45,75 +47,109 @@ export function desktopAssetUrl(path: string) {
   return convertFileSrc(path);
 }
 
-async function runPythonJob<T>(
-  request: {
-    kind: "transcribe" | "separate";
-    mode?: DesktopMode;
-    file: File;
-  },
-  onProgress?: DesktopProgressHandler
-): Promise<T> {
-  const eventName = "passaggio://backend-event";
-  let unlisten: UnlistenFn | undefined;
-  let settled = false;
-
-  const result = new Promise<T>(async (resolve, reject) => {
-    const finish = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      unlisten?.();
-      callback();
-    };
-
-    try {
-      unlisten = await listen<BackendEvent>(eventName, (event) => {
-        const payload = event.payload;
-        const message = payload.event;
-        if (!message || message.type === undefined) return;
-
-        if (message.type === "progress") {
-          onProgress?.(message.progress ?? 0, message.status ?? "");
-          return;
-        }
-
-        if (message.type === "error") {
-          finish(() => reject(new Error(message.error || "Desktop backend failed.")));
-          return;
-        }
-
-        if (message.type === "completed") {
-          finish(() => resolve(message as T));
-        }
-      });
-
-      const bytes = Array.from(new Uint8Array(await request.file.arrayBuffer()));
-      await invoke("start_python_job", {
-        kind: request.kind,
-        mode: request.mode ?? null,
-        fileName: request.file.name,
-        fileBytes: bytes,
-        // Same as the web upload: ask for beat tracking so bar lines follow the song.
-        beatGrid: request.kind === "transcribe",
-      });
-    } catch (error) {
-      finish(() => reject(error instanceof Error ? error : new Error(String(error))));
-    }
-  });
-
-  return result;
-}
-
 export function runDesktopTranscription(
   file: File,
   mode: DesktopMode,
   onProgress?: DesktopProgressHandler
 ) {
-  return runPythonJob<DesktopTranscriptionResult>(
-    { kind: "transcribe", mode, file },
+  // Raw bytes like the other jobs; beat tracking on, as on the web.
+  return runTrackedJob<DesktopTranscriptionResult>(async () => {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return invoke<string>("start_raw_job", bytes, {
+      headers: { "x-kind": "transcribe", "x-mode": mode, "x-beat-grid": "true", "x-file-ext": fileExtension(file) },
+    });
+  }, onProgress);
+}
+
+/**
+ * Runs one backend job and settles with its own "completed" event. Events are matched by
+ * job id (events that arrive before the id is known are held, then filtered), so several
+ * jobs can run at once.
+ */
+async function runTrackedJob<T>(start: () => Promise<string>, onProgress?: DesktopProgressHandler): Promise<T> {
+  type Payload = { job_id: string; event: BackendEvent["event"] };
+  let jobId: string | undefined;
+  let unlisten: UnlistenFn | undefined;
+  const early: Payload[] = [];
+  try {
+    return await new Promise<T>(async (resolve, reject) => {
+      const handle = ({ job_id, event }: Payload) => {
+        if (job_id !== jobId || !event) return;
+        if (event.type === "progress") onProgress?.(event.progress ?? 0, event.status ?? "");
+        if (event.type === "error") reject(new Error(event.error || "Desktop backend failed."));
+        if (event.type === "completed") resolve(event as unknown as T);
+      };
+      try {
+        unlisten = await listen<Payload>("passaggio://backend-event", ({ payload }) => {
+          if (jobId === undefined) early.push(payload);
+          else handle(payload);
+        });
+        jobId = await start();
+        early.splice(0).forEach(handle);
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  } finally {
+    unlisten?.();
+  }
+}
+
+function fileExtension(file: File) {
+  return (file.name.split(".").pop() ?? "").replace(/[^a-z0-9]/gi, "").slice(0, 8) || "bin";
+}
+
+/** Sends the file as raw bytes (fine for large videos) instead of a JSON number array. */
+async function startRawJob(kind: "separate" | "studio", file: File) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return invoke<string>("start_raw_job", bytes, {
+    headers: { "x-kind": kind, "x-file-ext": fileExtension(file) },
+  });
+}
+
+export function runDesktopSeparation(file: File, onProgress?: DesktopProgressHandler) {
+  return runTrackedJob<DesktopSeparationResult>(() => startRawJob("separate", file), onProgress);
+}
+
+export type DesktopStudioResult = {
+  mode: "studio";
+  audioPath: string;
+  audioFileName: string;
+  videoPath?: string;
+  videoFileName?: string;
+  /** The same part of the original, for comparing (original.mp4 or mix.wav). */
+  originalVideoPath?: string;
+  originalAudioPath: string;
+  midiPath: string;
+  midiFileName: string;
+  start: number;
+  duration: number | null;
+  /** "studio" when the downloaded studio sample pack was used, "app" for the built-in samples. */
+  samples: "app" | "studio";
+};
+
+/** Studio version demo straight from a file (separates it first). */
+export function runDesktopStudio(file: File, onProgress?: DesktopProgressHandler) {
+  return runTrackedJob<DesktopStudioResult>(() => startRawJob("studio", file), onProgress);
+}
+
+/** Studio version from an earlier separation in this app (reuses its stems). */
+export function runDesktopStudioFromStems(
+  options: { sourcePath: string; stemsDir: string; start?: number; duration?: number },
+  onProgress?: DesktopProgressHandler
+) {
+  return runTrackedJob<DesktopStudioResult>(
+    () =>
+      invoke<string>("start_studio_from_stems", {
+        sourcePath: options.sourcePath,
+        stemsDir: options.stemsDir,
+        start: options.start ?? null,
+        duration: options.duration ?? null,
+      }),
     onProgress
   );
 }
 
-export function runDesktopSeparation(file: File, onProgress?: DesktopProgressHandler) {
-  return runPythonJob<DesktopSeparationResult>({ kind: "separate", file }, onProgress);
+export function runDesktopInstallSamples(onProgress?: DesktopProgressHandler) {
+  return runTrackedJob<{ installed: boolean; path: string }>(() => invoke<string>("start_install_samples"), onProgress);
 }

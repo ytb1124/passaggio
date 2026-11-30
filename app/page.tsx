@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Midi } from "@tonejs/midi";
 import * as Tone from "tone";
 import {
@@ -15,6 +15,7 @@ import {
   type BendPoint,
   type SampleInstrumentKey,
 } from "./lib/sampler";
+import { StudioNextSteps, type StudioSource } from "./studio-next-steps";
 
 type ModeType = "piano" | "bass" | "drums" | "general";
 type Language = "en" | "ko";
@@ -249,7 +250,8 @@ const GM_DRUM_LABELS: Record<number, string> = {
   57: "Crash 2",
   59: "Ride 2",
 };
-const MIDI_CONVERTIBLE_STEMS: StemName[] = ["drums", "bass"];
+// "other" (guitar, keys, ...) goes through Other/General mode (dettato), like the launcher's Other button.
+const MIDI_CONVERTIBLE_STEMS: StemName[] = ["drums", "bass", "other"];
 const STEM_WAVEFORM_PEAK_COUNT = 3600;
 function createInitialStemMidiConversions(): Record<StemName, StemMidiConversionState> {
   return {
@@ -583,7 +585,7 @@ const UI_COPY = {
     heroCopy: "Turn audio and MIDI into an expressive, performance-ready arrangement.",
     chooseWorkspace: "Choose a workspace to begin.",
     individualMidi: "Individual track MIDI conversion",
-    individualMidiCopy: "Upload an isolated instrument track and edit the generated MIDI.",
+    individualMidiCopy: "For a file with just one instrument: turn it into MIDI and edit it.",
     tagline: "Edit with intent. Export with confidence.",
     switchMode: "Switch mode",
     startSession: "Start a session",
@@ -593,8 +595,10 @@ const UI_COPY = {
     openMidi: "Open MIDI",
     openMidiCopy: "Bring in a MIDI file and refine every performance detail.",
     uploadAudio: "Upload source audio",
-    uploadMusic: "Upload music file",
-    uploadMusicCopy: "Upload one song and receive four playable stems.",
+    uploadMusic: "Upload a song or video",
+    uploadMusicCopy: "Hear it split into vocals, drums, bass and the rest, then turn it into MIDI or a studio version. MP3, WAV, MP4, MOV.",
+    processedLocally: "Files are processed on this computer only.",
+    leaveStudioResult: "Your studio version isn't saved yet. Leave anyway?",
     uploadingStemAudio: "Uploading music file...",
     preparingStemSession: "Preparing your stem session",
     separatingStems: "Splitting your song into tracks. You can keep this window open.",
@@ -621,7 +625,7 @@ const UI_COPY = {
     stemDownload: "Download",
     stemPlayer: "Stem playback",
     stemFile: "Source",
-    otherMode: "Other",
+    otherMode: "Guitar & others",
     openMidiFile: "Open MIDI file",
     processing: "Processing",
     processed: "processed",
@@ -697,7 +701,7 @@ const UI_COPY = {
     heroCopy: "오디오와 MIDI를 표현력 있는 완성형 퍼포먼스로 다듬어 보세요.",
     chooseWorkspace: "워크스페이스를 선택하여 시작하세요.",
     individualMidi: "개별 트랙 MIDI 변환",
-    individualMidiCopy: "악기별로 분리된 오디오를 업로드하고 생성된 MIDI를 편집하세요.",
+    individualMidiCopy: "악기 하나만 녹음된 파일이라면 바로 MIDI로 바꿔 편집하세요.",
     tagline: "의도대로 편집하고, 자신 있게 내보내세요.",
     switchMode: "모드 변경",
     startSession: "세션 시작",
@@ -707,8 +711,10 @@ const UI_COPY = {
     openMidi: "MIDI 열기",
     openMidiCopy: "MIDI 파일을 불러와 퍼포먼스의 모든 디테일을 다듬으세요.",
     uploadAudio: "소스 오디오 업로드",
-    uploadMusic: "음악 파일 업로드",
-    uploadMusicCopy: "음악 파일 하나를 업로드하면 4개 stem을 재생하고 다운로드할 수 있습니다.",
+    uploadMusic: "곡이나 영상 올리기",
+    uploadMusicCopy: "보컬·드럼·베이스·나머지로 나눠 들어 보고, MIDI나 스튜디오 버전으로 만들어요. MP3, WAV, MP4, MOV.",
+    processedLocally: "파일은 이 컴퓨터에서만 처리돼요.",
+    leaveStudioResult: "스튜디오 버전을 아직 저장하지 않았어요. 그래도 나갈까요?",
     uploadingStemAudio: "음악 파일 업로드 중...",
     preparingStemSession: "Stem 세션을 준비하고 있습니다",
     separatingStems: "음악을 트랙별로 나누는 중입니다. 이 창을 열어 두세요.",
@@ -735,7 +741,7 @@ const UI_COPY = {
     stemDownload: "다운로드",
     stemPlayer: "Stem 재생",
     stemFile: "원본 파일",
-    otherMode: "Other",
+    otherMode: "기타·그 외 악기",
     openMidiFile: "MIDI 파일 열기",
     processing: "처리 중",
     processed: "처리됨",
@@ -839,6 +845,13 @@ export default function Home() {
   const [processingStatus, setProcessingStatus] = useState("");
   const [processingProgress, setProcessingProgress] = useState(0);
   const [stemFileName, setStemFileName] = useState("");
+  // The uploaded song/video and where its separation lives, for "Do more with this song".
+  const [stemSourceFile, setStemSourceFile] = useState<File | null>(null);
+  const [stemSource, setStemSource] = useState<StudioSource | null>(null);
+  const [stemSongDuration, setStemSongDuration] = useState<number | null>(null);
+  const hasUnsavedStudioResultRef = useRef(false);
+  // Read after hydration so the static export renders the same markup on the server and client.
+  const isDesktop = useSyncExternalStore(() => () => {}, isDesktopRuntime, () => false);
   const [stemResult, setStemResult] = useState<StemJobResult | null>(null);
   const [isSeparatingStems, setIsSeparatingStems] = useState(false);
   const [stemStatus, setStemStatus] = useState("");
@@ -1944,7 +1957,7 @@ export default function Home() {
       );
 
       if (isDesktopRuntime()) {
-        const mode = stemName === "drums" ? "drums" : "bass";
+        const mode = stemName === "drums" ? "drums" : stemName === "other" ? "general" : "bass";
         const result = await runDesktopTranscription(audioFile, mode, (progress, status) => {
           updateStemMidiConversion(stemName, {
             progress,
@@ -1976,7 +1989,7 @@ export default function Home() {
       if (stemName === "drums") {
         formData.append("separate", "false");
       } else {
-        formData.append("mode", "bass");
+        formData.append("mode", stemName === "other" ? "general" : "bass");
       }
       // Ask for beat tracking so the MIDI carries the song's tempo map (note times are unchanged).
       formData.append("beatGrid", "true");
@@ -2104,6 +2117,10 @@ export default function Home() {
     if (!file) return;
 
     setStemFileName(file.name);
+    setStemSourceFile(file);
+    setStemSource(null);
+    setStemSongDuration(null);
+    hasUnsavedStudioResultRef.current = false;
     setStemResult(null);
     setIsStemMixerOpen(false);
     setIsSeparatingStems(true);
@@ -2126,6 +2143,10 @@ export default function Home() {
 
     if (isDesktopRuntime()) {
       try {
+        const durationSeconds = await readAudioMetadataDuration(file);
+        stemAudioDurationRef.current = durationSeconds;
+        setStemSongDuration(durationSeconds);
+        setStemEstimateSeconds(estimateStemSeparationSeconds(durationSeconds));
         const result = await runDesktopSeparation(file, (progress, status) => {
           setStemProgress(progress);
           setStemStatus(status || copy.separatingStems);
@@ -2142,6 +2163,14 @@ export default function Home() {
             ])
           ) as Partial<Record<StemName, string>>,
         });
+        const firstStem = Object.values(result.stems)[0];
+        if (result.inputPath && firstStem) {
+          setStemSource({
+            kind: "desktop",
+            sourcePath: result.inputPath,
+            stemsDir: firstStem.slice(0, firstStem.lastIndexOf("/")),
+          });
+        }
         setStemProgress(100);
         setStemStatus(copy.openStemMixer);
         setIsSeparatingStems(false);
@@ -2163,6 +2192,7 @@ export default function Home() {
     try {
       const audioDurationSeconds = await readAudioMetadataDuration(file);
       stemAudioDurationRef.current = audioDurationSeconds;
+      setStemSongDuration(audioDurationSeconds);
       setStemEstimateSeconds(estimateStemSeparationSeconds(audioDurationSeconds));
 
       const response = await fetch(`${API_BASE_URL}/api/separate`, {
@@ -2176,6 +2206,7 @@ export default function Home() {
 
       const result = await response.json();
 
+      setStemSource({ kind: "web", separateJobId: result.jobId });
       setStemStatus(copy.queued);
       pollStemJob(result.jobId);
     } catch {
@@ -2528,6 +2559,8 @@ export default function Home() {
   }
 
   function returnFromStemMixer() {
+    if (hasUnsavedStudioResultRef.current && !window.confirm(copy.leaveStudioResult)) return;
+    hasUnsavedStudioResultRef.current = false;
     stopStemMix();
     setIsStemMixerOpen(false);
     setStemResult(null);
@@ -2872,7 +2905,7 @@ export default function Home() {
     return (
       <main
         className="logic-daw stem-mixer-page"
-        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "sans-serif" }}
+        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "inherit" }}
       >
         <header className="logic-daw-header">
           <div className="workspace-brand">
@@ -3082,6 +3115,25 @@ export default function Home() {
               );
             })}
           </div>
+          <StudioNextSteps
+            language={language}
+            source={stemSource}
+            sourceFile={stemSourceFile}
+            songDuration={stemSongDuration ?? stemMixerDuration}
+            currentTime={stemMixTime}
+            onHasUnsavedResult={(value) => {
+              hasUnsavedStudioResultRef.current = value;
+            }}
+            onOpenMidi={async (url, fileName) => {
+              if (hasUnsavedStudioResultRef.current && !window.confirm(copy.leaveStudioResult)) return;
+              hasUnsavedStudioResultRef.current = false;
+              stopStemMix();
+              handleModeChange("general");
+              setIsStemMixerOpen(false);
+              setHasSelectedMode(true);
+              await loadMidiFromUrl(url, fileName);
+            }}
+          />
         </section>
       </main>
     );
@@ -3091,7 +3143,7 @@ export default function Home() {
     return (
       <main
         className="logic-daw passaggio-onboarding"
-        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "sans-serif" }}
+        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "inherit" }}
       >
         <section className="mode-launcher" style={glassPanelStyle}>
           <div className="language-switch" role="group" aria-label="Language">
@@ -3116,7 +3168,7 @@ export default function Home() {
               id="passaggio-stem-upload"
               className="stem-upload-input"
               type="file"
-              accept="audio/*"
+              accept="audio/*,video/*"
               onChange={handleStemUpload}
               disabled={isSeparatingStems}
               aria-label={copy.uploadMusic}
@@ -3131,6 +3183,7 @@ export default function Home() {
                 <small>{copy.uploadMusicCopy}</small>
               </span>
             </label>
+            {isDesktop && <p className="stem-local-note">{copy.processedLocally}</p>}
             {stemFileName && (
               <p className="stem-source-file">
                 <span>{copy.stemFile}</span>
@@ -3177,6 +3230,11 @@ export default function Home() {
               <p className="stem-modal-kicker">PASSAGGIO STEMS</p>
               <h2>{copy.preparingStemSession}</h2>
               <p>{stemStatus || copy.separatingStems}</p>
+              {stemSongDuration ? (
+                <p className="stem-modal-length">
+                  {stemFileName} · {formatTime(stemSongDuration)}
+                </p>
+              ) : null}
               <div className="stem-modal-countdown">
                 <span>{isPastStemEstimate ? copy.finishingStems : copy.timeRemaining}</span>
                 <strong>{stemCountdownLabel}</strong>
@@ -3194,7 +3252,7 @@ export default function Home() {
   return (
     <main
       className="logic-daw"
-      style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "sans-serif" }}
+      style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "inherit" }}
       >
       <header className="logic-daw-header">
         <div className="workspace-brand">
@@ -3782,7 +3840,7 @@ export default function Home() {
                         : "rgba(255, 255, 255, 0.72)",
                       color: black ? "#ffffff" : drumName ? "#17202e" : "#7a8798",
                       fontSize: mode === "drums" ? 9 : 10,
-                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      fontFamily: "var(--font-app-mono), ui-monospace, Menlo, monospace",
                       whiteSpace: "nowrap",
                     }}
                   >

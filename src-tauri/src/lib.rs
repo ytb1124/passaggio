@@ -2,7 +2,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -55,7 +56,77 @@ fn start_python_job(
   file_bytes: Vec<u8>,
   beat_grid: Option<bool>,
 ) -> Result<String, String> {
-  if kind != "transcribe" && kind != "separate" {
+  spawn_job(app, kind, mode, Some((file_name, &file_bytes)), None, Vec::new(), beat_grid)
+}
+
+fn header(request: &tauri::ipc::Request<'_>, name: &str) -> Option<String> {
+  request
+    .headers()
+    .get(name)
+    .and_then(|value| value.to_str().ok())
+    .map(|value| value.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(16).collect())
+}
+
+/// Same jobs as start_python_job, but the file arrives as a raw binary body (videos are too
+/// large for a JSON number array). Headers: x-kind, x-file-ext, optional x-mode and x-beat-grid.
+#[tauri::command]
+fn start_raw_job(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+  let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+    return Err("Expected the file as raw bytes.".to_string());
+  };
+  let kind = header(&request, "x-kind").unwrap_or_default();
+  let ext = header(&request, "x-file-ext").filter(|e| !e.is_empty()).unwrap_or_else(|| "mp4".to_string());
+  let mode = header(&request, "x-mode");
+  let beat_grid = header(&request, "x-beat-grid").map(|value| value == "true");
+  spawn_job(app, kind, mode, Some((format!("input.{ext}"), bytes)), None, Vec::new(), beat_grid)
+}
+
+/// Studio version from an earlier separation in this app: reuse its upload and stems.
+/// Both paths must be inside the app's own job folder.
+#[tauri::command]
+fn start_studio_from_stems(
+  app: AppHandle,
+  source_path: String,
+  stems_dir: String,
+  start: Option<f64>,
+  duration: Option<f64>,
+) -> Result<String, String> {
+  let root = fs::canonicalize(std::env::temp_dir().join("passaggio"))
+    .map_err(|error| format!("No earlier separation found: {error}"))?;
+  let inside = |path: &str| {
+    fs::canonicalize(path).ok().filter(|resolved| resolved.starts_with(&root))
+  };
+  let source = inside(&source_path).ok_or("That separation is not available any more. Upload the file again.")?;
+  let stems = inside(&stems_dir).ok_or("That separation is not available any more. Upload the file again.")?;
+  let mut extra: Vec<OsString> = vec!["--stems-dir".into(), stems.into_os_string()];
+  if let Some(start) = start {
+    extra.push("--start".into());
+    extra.push(format!("{start:.3}").into());
+  }
+  if let Some(duration) = duration {
+    extra.push("--duration".into());
+    extra.push(format!("{duration:.3}").into());
+  }
+  spawn_job(app, "studio".to_string(), None, None, Some(source), extra, None)
+}
+
+/// Download and unpack the studio sample pack (backend/pipeline.py install_studio_samples).
+#[tauri::command]
+fn start_install_samples(app: AppHandle) -> Result<String, String> {
+  spawn_job(app, "install-samples".to_string(), None, None, None, Vec::new(), None)
+}
+
+fn spawn_job(
+  app: AppHandle,
+  kind: String,
+  mode: Option<String>,
+  file: Option<(String, &[u8])>,
+  input_path: Option<PathBuf>,
+  extra_args: Vec<OsString>,
+  beat_grid: Option<bool>,
+) -> Result<String, String> {
+  // "studio" is the fancam -> studio version demo (backend/pipeline.py studio()).
+  if !matches!(kind.as_str(), "transcribe" | "separate" | "studio" | "install-samples") {
     return Err(format!("Unsupported backend job: {kind}"));
   }
 
@@ -90,9 +161,14 @@ fn start_python_job(
   let output_dir = job_dir.join("outputs");
   fs::create_dir_all(&output_dir)
     .map_err(|error| format!("Could not create job directory: {error}"))?;
-  let input_path = job_dir.join(safe_file_name(&file_name));
-  fs::write(&input_path, file_bytes)
-    .map_err(|error| format!("Could not write the selected audio file: {error}"))?;
+  let input_path = match file {
+    Some((file_name, bytes)) => {
+      let path = job_dir.join(safe_file_name(&file_name));
+      fs::write(&path, bytes).map_err(|error| format!("Could not write the selected file: {error}"))?;
+      Some(path)
+    }
+    None => input_path,
+  };
 
   let mut command = if let Some(sidecar) = sidecar {
     let mut command = Command::new(sidecar);
@@ -109,12 +185,13 @@ fn start_python_job(
   command
     .current_dir(&project_root)
     .env("PYTHONUNBUFFERED", "1")
-    .arg("--input")
-    .arg(&input_path)
-    .arg("--output-dir")
-    .arg(&output_dir)
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+  if kind != "install-samples" {
+    let input_path = input_path.ok_or("This job needs an input file.")?;
+    command.arg("--input").arg(&input_path).arg("--output-dir").arg(&output_dir);
+  }
+  command.args(&extra_args);
 
   if let Some(mode) = mode {
     command.arg("--mode").arg(mode);
@@ -184,7 +261,12 @@ fn start_python_job(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    .invoke_handler(tauri::generate_handler![start_python_job])
+    .invoke_handler(tauri::generate_handler![
+      start_python_job,
+      start_raw_job,
+      start_studio_from_stems,
+      start_install_samples
+    ])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(

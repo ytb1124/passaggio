@@ -306,6 +306,80 @@ async def drums(
     return {"jobId": job_id}
 
 
+def process_studio_job(job_id: str, input_media: Path, stems_dir: Path | None = None,
+                       start: float = 0.0, duration: float | None = None):
+    """Studio version demo (pipeline.studio): local paths become /outputs URLs."""
+    job_output_dir = OUTPUT_DIR / job_id
+    try:
+        result = pipeline.studio(input_media=input_media, output_dir=job_output_dir,
+                                 progress=_progress_callback(job_id), stems_dir=stems_dir,
+                                 start=start, duration=duration)
+        web_result = dict(result)
+        for key in ("audioPath", "videoPath", "midiPath", "originalAudioPath", "originalVideoPath"):
+            path = web_result.pop(key, None)
+            if path:
+                relative = Path(path).resolve().relative_to(job_output_dir.resolve()).as_posix()
+                web_result[key.replace("Path", "Url")] = output_url(job_id, relative)
+        update_job(job_id, progress=100, status="Done.", result=web_result)
+    except subprocess.CalledProcessError as error:
+        update_job(job_id, progress=100, status="Error.", error=_subprocess_error(error))
+    except Exception as error:
+        update_job(job_id, progress=100, status="Error.", error=str(error))
+
+
+@app.post("/api/studio")
+async def studio(
+    file: UploadFile | None = File(None),
+    separateJobId: str | None = Form(None),
+    start: str | None = Form(None),
+    duration: str | None = Form(None),
+):
+    """Demo: fancam video/audio -> studio version (opt-in endpoint; other endpoints unchanged).
+    Either upload a file, or pass separateJobId to reuse an earlier /api/separate upload and its stems."""
+    job_id = str(uuid4())
+    stems_dir = None
+    if separateJobId:
+        source = JOBS.get(separateJobId)
+        uploads = sorted(UPLOAD_DIR.glob(f"{separateJobId}.*"))
+        if not source or source.get("mode") != "separate" or not source.get("result") or not uploads:
+            return {"error": "That separation is not available any more. Upload the file again."}
+        input_media, stems_dir = uploads[0], OUTPUT_DIR / separateJobId
+    elif file is not None:
+        input_media = UPLOAD_DIR / f"{job_id}{Path(file.filename or '').suffix or '.mp4'}"
+        await save_upload(file, input_media)
+    else:
+        return {"error": "Upload a file or choose a separated song."}
+
+    def seconds(value: str | None) -> float | None:
+        try:
+            return max(0.0, float(value)) if value not in (None, "") else None
+        except ValueError:
+            return None
+
+    JOBS[job_id] = {"jobId": job_id, "mode": "studio", "progress": 0, "status": "Queued.", "error": None, "result": None}
+    threading.Thread(target=process_studio_job,
+                     args=(job_id, input_media, stems_dir, seconds(start) or 0.0, seconds(duration)),
+                     daemon=True).start()
+    return {"jobId": job_id}
+
+
+@app.post("/api/studio-samples/install")
+async def install_studio_samples():
+    """Download and unpack the studio sample pack on this machine (a job; poll /api/jobs/{id})."""
+    job_id = str(uuid4())
+    JOBS[job_id] = {"jobId": job_id, "mode": "install-samples", "progress": 0, "status": "Queued.", "error": None, "result": None}
+
+    def work():
+        try:
+            update_job(job_id, progress=100, status="Done.",
+                       result=pipeline.install_studio_samples(progress=_progress_callback(job_id)))
+        except Exception as error:
+            update_job(job_id, progress=100, status="Error.", error=str(error))
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"jobId": job_id}
+
+
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str):
     if job_id not in JOBS:

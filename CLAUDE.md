@@ -79,6 +79,34 @@
   **박자 눈금 후속(2026-11-30)**: 데스크톱 앱도 transcribe 작업에 `--beat-grid`를 넘긴다(`desktop-backend.ts` → `start_python_job`의 `beat_grid`). 사이드카에 Beat This 체크포인트가 이미 들어 있어 오프라인 동작(기존 dist 사이드카로 30초 클립 실측 OK). 사이드카·앱 재빌드 전에는 반영 안 됨(이 맥에 cargo 없음, Rust 빌드 미확인).
   `beat_grid.fill_gaps`: 추적기가 빠뜨린 박(간격이 주변 중간값의 ≈k배, k≥2, |r−k|<0.25)을 채운다 — 빠진 박 하나가 이후 마디선을 전부 한 박 밀던 문제. 사전등록 검사(slakh_train 57곡, 드럼 온셋의 16분 격자 적중률 ±25 ms): 3곡에 33박 추가, 하락 0곡, 변화 0(빠진 구간에 드럼 없음) → 채택. 마디 번호 효과는 구조상이며 측정치 아님.
   정확도 검사(heldout slakh 20곡, 드럼 온셋 적중률): 새 격자 중간값 0.90, 고정 템포 0초 시작 격자보다 나은 곡 17/20, 위상을 최적으로 맞춘 고정 격자 이상 15/20(사전 기준 16 → 1곡 차 불합격). 실패 곡: 추적 박이 드럼 온셋보다 일관되게 늦음(+1.5~+30 ms, 중간값 ~12 ms — Slakh 렌더 지연인지 추적기 지연인지 미확인, 보정 안 함), 박을 더하거나 빼는 곡(Track01877·01902). heldout MIDI는 템포가 지워져(전부 120) 박·다운비트 정답으로 못 씀 → 다운비트·박자표 정확도는 여전히 미검증(take_five 5/4가 4/4로 나옴).
+
+## ★ 2026-11-30 데스크톱 dettato 포함 + 스튜디오 버전 데모 (사용자 승인) — 브랜치 desktop/dettato-studio
+- **데스크톱 앱에 dettato 포함**: 메인 사이드카 안에서 그 torch(2.12.1)로 돈다 — `.venv-backend`에 `pip install --no-deps dettato==2.0.0`(다른 패키지 변화 없음,
+  pip freeze 비교), `packaging/passaggio-backend.spec`이 dettato와 가중치 4개(107 MB)를 `models/dettato-weights`로 묶고 `DETTATO_WEIGHTS`로 오프라인 로드.
+  `pipeline._dettato_cmd()`: 소스 실행은 격리 venv(.venv-dettato, torch 2.14.1) 그대로, 데스크톱(frozen)은 사이드카 자신으로 스크립트 실행. 이전엔 데스크톱 General이 Basic Pitch로 폴백했다.
+  사전 기준(3곡 모두 노트 동일 또는 곡별 onset±10ms F1≥0.99): torch 2.12.1 vs 2.14.1이 trios/slakh/mdb 클립에서 노트 335/460/503개 **완전히 동일** → 통과.
+  빌드한 .app 안 General(깨끗한 env)도 venv와 노트 동일. 처음엔 별도 워커(723 MB, torch 두 벌)로 넣었다가 이 결과로 합쳤다 → .app 4.7 → 3.7 GB(backend 1.1 + adtof 1.5 GB).
+- **스튜디오 버전 데모**(`pipeline.studio`, CLI `studio`, 웹 `POST /api/studio`, 데스크톱 `start_studio_job`): 영상/오디오 → ffmpeg 추출 → htdemucs →
+  반주 합(bass+other+drums)을 dettato → 드럼 스템 ADTOF → 비트(beat_grid, `band_dettato_grid.mid`) → `music_context.py --quantize 0 --no-regen`(드럼 정리) →
+  `studio_render.py` → 영상이면 원본 영상에 새 오디오를 입혀 `studio_version.mp4`. 기존 4개 모드·기본값은 그대로.
+  샘플: 스튜디오 샘플(2.6 GB, `~/Library/Application Support/Passaggio/studio-samples` 또는 `PASSAGGIO_STUDIO_SAMPLES`, 저장소에선 data/raw/samples_src)이
+  있으면 쓰고, 없으면 **앱 편집기 샘플(public/samples, 27 MB)만** 쓴다(`LightInstrument`, mp3 리드인 건너뛰기는 sampler.ts와 같은 규칙). 기본 샘플엔 기타가 없어 기타는 기존 KS 합성.
+  `PASSAGGIO_STUDIO_SAMPLES=`(빈 값)이면 앱 샘플만. 타이밍: 앱 샘플 렌더 온셋 지연 중간값 드럼 13.9/건반 19.8 ms(스튜디오 샘플 21.4/28.2 ms, 같은 측정).
+  검증: 30초 테스트 영상(MDB Beatles 믹스 + 회색 화면, 직캠 아님)으로 개발 venv 78초, **빌드한 .app 안의 사이드카(깨끗한 env)** 79초 완료(앱 샘플·dettato·ADTOF·beat_this),
+  8001 API 라운드트립과 브라우저 패널(업로드→진행→영상 재생·저장 링크) 확인. 결과 품질(정확도·청취)은 측정 안 함 → 화면에 "데모, 간단한 4인조 밴드 곡 권장" 안내.
+  데스크톱 업로드는 raw 바이너리 IPC(`x-file-ext` 헤더) — 기존 JSON 숫자 배열 방식은 영상엔 너무 느리다. 첫 화면 "03 스튜디오 버전(데모)" 패널(`app/studio-demo.tsx`).
+- **폰트**: Geist(실제론 Arial이 덮어씀) → IBM Plex Sans KR + IBM Plex Mono(next/font가 빌드 때 자체 호스팅, 오프라인 OK). 큰 제목(h1)은 700(사용자 요청).
+- **업로드 통합(2026-11-30, 사용자 승인 UX)**: 첫 화면 "03 스튜디오 버전" 칸을 없애고 맨 위 업로드 하나로 합침(오디오·영상, `accept="audio/*,video/*"`).
+  분리 → 믹서 → 믹서 아래 "이 곡으로 더 하기"(`app/studio-next-steps.tsx`): 밴드 전체 MIDI(원본 파일을 General=dettato로 → 편집기),
+  스튜디오 버전(재생 위치부터 30초 미리보기 / 전곡, **이미 분리한 스템 재사용** — `studio(stems_dir, start, duration)`, 웹 `separateJobId`, 데스크톱 `start_studio_from_stems`),
+  결과에서 원본↔스튜디오 A/B(같은 구간의 `original.mp4`/`mix.wav`를 같이 만들어 재생 위치 유지), 저장 안 한 결과가 있으면 나갈 때 확인.
+  믹서 Other 스템도 MIDI 변환(General). 개별 변환 Other 버튼 이름 "기타·그 외 악기". 데스크톱 첫 화면에 "이 컴퓨터에서만 처리돼요". 분리 창에 파일 길이.
+  샘플 설치 버튼: `pipeline.install_studio_samples`(CLI `install-samples`, 웹 `POST /api/studio-samples/install`, 데스크톱 `start_install_samples`) —
+  릴리스 `v0.4.0/passaggio-studio-samples-1.zip`(1.03 GB, 실제 쓰는 6개 라이브러리 + SOURCES.txt)을 받아 `~/Library/Application Support/Passaggio/studio-samples`에 푼다.
+  데스크톱 업로드는 전부 raw 바이너리(`start_raw_job`), 이벤트는 job id로 걸러 여러 작업 동시 실행. `separate`/`transcribe`가 영상이면 ffmpeg로 소리부터 뽑는다.
+  검증: 스템 재사용 미리보기 구간이 잘라낸 원본과 0 ms 어긋남(상관 1.000); 웹(8001)에서 영상 업로드→믹서→30초 미리보기(약 50초)→A/B(재생 위치·재생 상태 유지)
+  →샘플 설치(로컬 서버로 같은 zip)→다시 만들기 시 스튜디오 샘플 사용→밴드 MIDI가 확인 창 뒤 편집기에 악기별 트랙으로 열림. 취소 버튼은 없음(진행 중 작업 중단 미구현).
+- 남은 것: 스튜디오 샘플 묶음을 GitHub 릴리스에 올리기(공개 배포 — 사용자 확인 필요), 사용자 VST/AU 악기(pedalboard는 GPL-3.0 → 라이선스 결정 필요), ADTOF(TensorFlow 1.5 GB)가 앱 크기의 가장 큰 몫.
   한계: 데스크톱 앱 경로(Tauri `start_python_job`)는 아직 `--beat-grid`를 넘기지 않는다. Beat This 다운비트가 흔들리는 곡(take_five 5/4가 4/4로 잡힘)은 박선은 맞아도 마디 번호가 틀릴 수 있다 — 박자표 선택으로 바꿀 수 있다.
   화면 톤 정리("AI 티 안 나게")를 한 번 적용했다가 사용자 요청으로 되돌렸다(기존 UI 유지). 정리 버전 사본은 세션 스크래치패드에만 있다.
   ⚠ 개발 서버 재시작 직후 HMR 웹소켓이 끊기면 CSS 수정이 안 보일 수 있다 — 페이지 새로고침/서버 재시작으로 확인.

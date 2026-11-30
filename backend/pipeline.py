@@ -36,6 +36,8 @@ ADTOF_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "adtof_transcribe.py"
 DETTATO_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "dettato_transcribe.py"
 DRUM_VELOCITY_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "drum_velocity.py"
 BEAT_GRID_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "beat_grid.py"
+MUSIC_CONTEXT_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "music_context.py"
+STUDIO_RENDER_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "studio_render.py"
 PITCH_BEND_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "bass_pitch_bend.py"
 NOTE_VELOCITY_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "note_velocity.py"
 # 피치 벤드 f0 추출기(eval/heldout/pitchbend_eval.py 홀드아웃 결과로 선택). 환경변수로 바꿀 수 있다.
@@ -193,6 +195,18 @@ def _try_yourmt3(
     }
 
 
+def _dettato_cmd() -> list[str] | None:
+    """dettato command: the isolated venv from source; in the desktop app, the main sidecar itself
+    (dettato and its weights are bundled by packaging/passaggio-backend.spec and run on the sidecar's
+    torch — same notes as the venv on 3/3 test clips, 2026-11-30). None if neither is available."""
+    py = _isolated_py(".venv-dettato")
+    if py is not None and DETTATO_SCRIPT_PATH.exists():
+        return [py, str(DETTATO_SCRIPT_PATH)]
+    if getattr(sys, "frozen", False) and DETTATO_SCRIPT_PATH.exists():
+        return [sys.executable, str(DETTATO_SCRIPT_PATH)]
+    return None
+
+
 def _try_dettato(
     input_audio: Path,
     output_dir: Path,
@@ -204,13 +218,13 @@ def _try_dettato(
     출력은 저자 to_midi() 그대로다: 악기별 트랙(GM program) + 드럼 트랙(is_drum). YourMT3+ general
     경로처럼 드럼 트랙을 남긴다. 벨로시티도 dettato가 직접 내므로 다시 매기지 않는다.
     장치는 cuda → mps → cpu 자동 선택(DETTATO_DEVICE로 고정 가능). Round 3: eval/ROUND3_REPORT.md."""
-    py = _isolated_py(".venv-dettato")
-    if py is None or not DETTATO_SCRIPT_PATH.exists():
+    base_cmd = _dettato_cmd()
+    if base_cmd is None:
         print("dettato venv not found; using Basic Pitch.", file=sys.stderr)
         return None
     final_midi = output_dir / "general_dettato.mid"
     _emit(progress, 25, "Running dettato transcription...")
-    command = [py, str(DETTATO_SCRIPT_PATH), str(input_audio), str(final_midi),
+    command = [*base_cmd, str(input_audio), str(final_midi),
                "--device", os.environ.get("DETTATO_DEVICE", "auto")]
     try:
         completed = _run(command)
@@ -484,6 +498,12 @@ def transcribe(
     if not input_audio.exists():
         raise FileNotFoundError(f"Input audio does not exist: {input_audio}")
 
+    if input_audio.suffix.lower() in VIDEO_SUFFIXES:  # a video: transcribe its soundtrack
+        _emit(progress, 5, "Reading the audio from the video...")
+        soundtrack = output_dir / "source_audio.wav"
+        _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_audio), "-vn", "-ac", "2", "-ar", "44100", str(soundtrack)])
+        input_audio = soundtrack
+
     backend = resolve_backend(mode, backend)
     if mode == "piano":
         result = run_piano_mode(input_audio, output_dir, progress)
@@ -577,6 +597,11 @@ def separate(
         raise FileNotFoundError(f"Input audio does not exist: {input_audio}")
 
     _emit(progress, 10, "Uploaded audio.")
+    if input_audio.suffix.lower() in VIDEO_SUFFIXES:  # a video: separate its soundtrack
+        _emit(progress, 15, "Reading the audio from the video...")
+        soundtrack = output_dir / "source_audio.wav"
+        _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_audio), "-vn", "-ac", "2", "-ar", "44100", str(soundtrack)])
+        input_audio = soundtrack
     _emit(progress, 25, "Running HT-Demucs stem separation...")
     device = os.environ.get("DEMUCS_DEVICE", "cpu")
     completed = _run(
@@ -607,3 +632,200 @@ def separate(
     }
     _emit(progress, 100, "Done.")
     return result
+
+
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
+
+
+def _ffmpeg() -> str:
+    return os.environ.get("PASSAGGIO_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
+
+
+def light_samples_dir() -> Path:
+    """The editor's playback samples (public/samples). The desktop app ships them as a resource."""
+    resource = os.environ.get("PASSAGGIO_RESOURCE_DIR")
+    for candidate in ((Path(resource) / "_up_" / "public" / "samples") if resource else None,
+                      BASE_DIR / "public" / "samples"):
+        if candidate is not None and (candidate / "manifest.json").exists():
+            return candidate
+    raise FileNotFoundError("App samples (public/samples/manifest.json) not found.")
+
+
+def studio_samples_dir() -> Path | None:
+    """The optional studio sample pack, if the user downloaded it (or data/raw/samples_src in the repo)."""
+    configured = os.environ.get("PASSAGGIO_STUDIO_SAMPLES")
+    if configured is not None:  # set (even empty): use exactly this folder, no fallbacks
+        candidates = [Path(configured).expanduser()] if configured else []
+    else:
+        candidates = [Path.home() / "Library" / "Application Support" / "Passaggio" / "studio-samples",
+                      BASE_DIR / "data" / "raw" / "samples_src"]
+    for candidate in candidates:
+        if (candidate / "salamander_v3").exists():
+            return candidate
+    return None
+
+
+def studio(
+    input_media: Path,
+    output_dir: Path,
+    progress: ProgressCallback | None = None,
+    stems_dir: Path | None = None,
+    start: float = 0.0,
+    duration: float | None = None,
+) -> dict:
+    """Demo: fancam (video or audio) -> studio version. Separate, transcribe the band with dettato,
+    drums with ADTOF, play it back with samples and put the original vocals on top.
+
+    Uses the studio sample pack when it is installed, otherwise the app's own editor samples.
+    Independent of the four transcription modes; it changes none of them.
+
+    stems_dir: stems from an earlier separate() of the same file (vocals/bass/other/drums.wav),
+    reused instead of separating again. start/duration: make only that part (a quick preview).
+    Also writes the same part of the original (original.mp4 or mix.wav) so the two can be compared."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    input_media = input_media.resolve()
+    if not input_media.exists():
+        raise FileNotFoundError(f"Input does not exist: {input_media}")
+    is_video = input_media.suffix.lower() in VIDEO_SUFFIXES
+
+    import numpy as np
+    import soundfile as sf
+
+    start = max(0.0, float(start or 0.0))
+    window = ["-ss", f"{start:.3f}"] + (["-t", f"{float(duration):.3f}"] if duration else [])
+    _emit(progress, 3, "Reading the audio...")
+    mix = output_dir / "mix.wav"
+    _run([_ffmpeg(), "-v", "error", "-y", *window, "-i", str(input_media), "-vn", "-ac", "2", "-ar", "44100", str(mix)])
+
+    sep_dir = output_dir / "sep"
+    names = ("vocals", "bass", "other", "drums")
+    if stems_dir is not None and all((Path(stems_dir) / f"{name}.wav").exists() for name in names):
+        _emit(progress, 8, "Using the separated tracks...")
+        sep_dir.mkdir(parents=True, exist_ok=True)
+        stems = {}
+        for name in names:
+            info = sf.info(str(Path(stems_dir) / f"{name}.wav"))
+            first = int(round(start * info.samplerate))
+            frames = int(round(float(duration) * info.samplerate)) if duration else -1
+            audio, rate = sf.read(str(Path(stems_dir) / f"{name}.wav"), start=first, frames=frames, dtype="float32", always_2d=True)
+            stems[name] = str(sep_dir / f"{name}.wav")
+            sf.write(stems[name], audio, rate)
+    else:
+        _emit(progress, 8, "Separating vocals and instruments...")
+        stems = separate(mix, sep_dir, progress=None)["stems"]
+    for needed in names:
+        if needed not in stems:
+            raise RuntimeError(f"Separation did not produce a {needed} stem.")
+
+    parts = [sf.read(stems[name], dtype="float32", always_2d=True) for name in ("bass", "other", "drums")]
+    length = min(len(x) for x, _ in parts)
+    accomp = output_dir / "accomp.wav"
+    sf.write(accomp, np.sum([x[:length] for x, _ in parts], axis=0), parts[0][1])
+
+    _emit(progress, 35, "Transcribing the band (dettato)...")
+    dettato = _dettato_cmd()
+    if dettato is None:
+        raise RuntimeError("The studio demo needs dettato, which is not installed.")
+    pitched = output_dir / "band_dettato.mid"
+    _run([*dettato, str(accomp), str(pitched), "--device", os.environ.get("DETTATO_DEVICE", "auto")])
+
+    _emit(progress, 60, "Transcribing the drums...")
+    adtof = _try_adtof(Path(stems["drums"]), output_dir, None)
+    drums_midi = Path(adtof["midiPath"]) if adtof else pitched  # dettato's own drum track as fallback
+
+    _emit(progress, 70, "Tracking beats...")
+    beats_json = output_dir / "beats.json"
+    band_grid = output_dir / "band_dettato_grid.mid"
+    _run(_script_cmd(BEAT_GRID_SCRIPT_PATH, str(mix), str(pitched), str(band_grid), "--save-beats", str(beats_json)))
+
+    _emit(progress, 75, "Cleaning up the drums...")
+    ctx_dir = output_dir / "ctx"
+    _run(_script_cmd(MUSIC_CONTEXT_SCRIPT_PATH, "--pitched", str(pitched), "--drums", str(drums_midi),
+                     "--stems", str(sep_dir), "--beats", str(beats_json), "--out", str(ctx_dir),
+                     "--quantize", "0", "--no-regen"))
+    drums_clean = ctx_dir / "drums_clean.mid"
+
+    _emit(progress, 82, "Playing it back with samples...")
+    render_dir = output_dir / "render"
+    command = [STUDIO_RENDER_SCRIPT_PATH, "--pitched", str(pitched), "--drums", str(drums_clean if drums_clean.exists() else drums_midi),
+               "--vocals", stems["vocals"], "--ref", str(mix), "--ref-accomp", str(accomp), "--stems", str(sep_dir),
+               "--out", str(render_dir), "--light-samples", str(light_samples_dir())]
+    studio_dir = studio_samples_dir()
+    command += ["--studio-samples", str(studio_dir) if studio_dir is not None else ""]
+    completed = _run(_script_cmd(*[str(c) for c in command]))
+    info = _last_json_line(completed.stdout)
+    audio = render_dir / "studio_mix.wav"
+
+    result = {
+        "mode": "studio",
+        "audioPath": str(audio.resolve()),
+        "audioFileName": "studio_mix.wav",
+        "midiPath": str((band_grid if band_grid.exists() else pitched).resolve()),
+        "midiFileName": (band_grid if band_grid.exists() else pitched).name,
+        "samples": info.get("samples", "app"),
+        "demo": True,
+    }
+    result.update({"start": round(start, 3), "duration": round(float(duration), 3) if duration else None,
+                   "originalAudioPath": str(mix.resolve())})
+    if is_video:
+        _emit(progress, 93, "Putting the new sound on the video...")
+        original = output_dir / "original.mp4"
+        if start > 0 or duration:  # cut the same part, re-encoded so it starts exactly there
+            _run([_ffmpeg(), "-v", "error", "-y", *window, "-i", str(input_media), "-c:v", "libx264", "-preset", "veryfast",
+                  "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(original)])
+        else:
+            _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_media), "-c", "copy", "-movflags", "+faststart", str(original)])
+        video = output_dir / "studio_version.mp4"
+        _run([_ffmpeg(), "-v", "error", "-y", "-i", str(original), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
+              "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest", "-movflags", "+faststart", str(video)])
+        result["videoPath"] = str(video.resolve())
+        result["videoFileName"] = video.name
+        result["originalVideoPath"] = str(original.resolve())
+    _emit(progress, 100, "Done.")
+    return result
+
+
+STUDIO_SAMPLES_URL = "https://github.com/ytb1124/passaggio/releases/download/v0.4.0/passaggio-studio-samples-1.zip"
+
+
+def studio_samples_install_dir() -> Path:
+    configured = os.environ.get("PASSAGGIO_STUDIO_SAMPLES")
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / "Library" / "Application Support" / "Passaggio" / "studio-samples"
+
+
+def install_studio_samples(progress: ProgressCallback | None = None, url: str | None = None) -> dict:
+    """Download and unpack the studio sample pack (about 1 GB) where studio_samples_dir() looks."""
+    import urllib.request
+    import zipfile
+
+    url = url or os.environ.get("PASSAGGIO_STUDIO_SAMPLES_URL") or STUDIO_SAMPLES_URL
+    dest = studio_samples_install_dir()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    archive = dest.parent / "studio-samples-download.zip"
+    _emit(progress, 1, "Downloading the studio samples...")
+    with urllib.request.urlopen(url) as response, archive.open("wb") as out:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = response.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if total:
+                _emit(progress, min(85, int(done / total * 85)), "Downloading the studio samples...")
+    _emit(progress, 88, "Unpacking...")
+    staging = dest.parent / "studio-samples-unpacking"
+    shutil.rmtree(staging, ignore_errors=True)
+    with zipfile.ZipFile(archive) as pack:
+        pack.extractall(staging)
+    if not (staging / "salamander_v3").exists():
+        raise RuntimeError("The downloaded sample pack is not complete.")
+    if dest.exists():
+        shutil.rmtree(dest)
+    staging.rename(dest)
+    archive.unlink(missing_ok=True)
+    _emit(progress, 100, "Done.")
+    return {"mode": "install-samples", "path": str(dest), "installed": True}

@@ -92,6 +92,8 @@ async function runPythonJob<T>(
         mode: request.mode ?? null,
         fileName: request.file.name,
         fileBytes: bytes,
+        // Same as the web upload: ask for beat tracking so bar lines follow the song.
+        beatGrid: request.kind === "transcribe",
       });
     } catch (error) {
       finish(() => reject(error instanceof Error ? error : new Error(String(error))));

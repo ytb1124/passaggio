@@ -1,0 +1,162 @@
+[
+ {
+  "song": "Track01876",
+  "onsets": 229,
+  "new": 0.917,
+  "old_a": 0.262,
+  "old_b": 0.332,
+  "bpm": 88.2
+ },
+ {
+  "song": "Track01877",
+  "onsets": 416,
+  "new": 0.514,
+  "old_a": 0.522,
+  "old_b": 0.524,
+  "bpm": 130.4
+ },
+ {
+  "song": "Track01880",
+  "onsets": 375,
+  "new": 0.931,
+  "old_a": 0.525,
+  "old_b": 0.539,
+  "bpm": 157.9
+ },
+ {
+  "song": "Track01881",
+  "onsets": 339,
+  "new": 0.997,
+  "old_a": 0.448,
+  "old_b": 0.457,
+  "bpm": 130.4
+ },
+ {
+  "song": "Track01882",
+  "onsets": 154,
+  "new": 0.89,
+  "old_a": 0.253,
+  "old_b": 0.403,
+  "bpm": 83.3
+ },
+ {
+  "song": "Track01883",
+  "onsets": 367,
+  "new": 0.989,
+  "old_a": 0.398,
+  "old_b": 0.411,
+  "bpm": 111.1
+ },
+ {
+  "song": "Track01884",
+  "onsets": 301,
+  "new": 0.987,
+  "old_a": 0.256,
+  "old_b": 0.286,
+  "bpm": 76.9
+ },
+ {
+  "song": "Track01887",
+  "onsets": 261,
+  "new": 1.0,
+  "old_a": 0.479,
+  "old_b": 0.502,
+  "bpm": 130.4
+ },
+ {
+  "song": "Track01888",
+  "onsets": 312,
+  "new": 0.936,
+  "old_a": 0.244,
+  "old_b": 0.282,
+  "bpm": 78.9
+ },
+ {
+  "song": "Track01892",
+  "onsets": 299,
+  "new": 0.839,
+  "old_a": 0.458,
+  "old_b": 0.518,
+  "bpm": 142.9
+ },
+ {
+  "song": "Track01893",
+  "onsets": 211,
+  "new": 0.36,
+  "old_a": 0.204,
+  "old_b": 0.773,
+  "bpm": 107.1
+ },
+ {
+  "song": "Track01895",
+  "onsets": 262,
+  "new": 0.996,
+  "old_a": 0.504,
+  "old_b": 0.626,
+  "bpm": 136.4
+ },
+ {
+  "song": "Track01898",
+  "onsets": 185,
+  "new": 0.589,
+  "old_a": 0.276,
+  "old_b": 0.373,
+  "bpm": 83.3
+ },
+ {
+  "song": "Track01899",
+  "onsets": 240,
+  "new": 0.854,
+  "old_a": 0.404,
+  "old_b": 0.463,
+  "bpm": 115.4
+ },
+ {
+  "song": "Track01900",
+  "onsets": 168,
+  "new": 0.601,
+  "old_a": 0.351,
+  "old_b": 0.369,
+  "bpm": 103.4
+ },
+ {
+  "song": "Track01901",
+  "onsets": 80,
+  "new": 0.863,
+  "old_a": 0.375,
+  "old_b": 0.537,
+  "bpm": 125.0
+ },
+ {
+  "song": "Track01902",
+  "onsets": 67,
+  "new": 0.269,
+  "old_a": 0.0,
+  "old_b": 0.955,
+  "bpm": 76.9
+ },
+ {
+  "song": "Track01903",
+  "onsets": 262,
+  "new": 0.996,
+  "old_a": 0.477,
+  "old_b": 0.523,
+  "bpm": 150.0
+ },
+ {
+  "song": "Track01905",
+  "onsets": 289,
+  "new": 0.997,
+  "old_a": 1.0,
+  "old_b": 1.0,
+  "bpm": 107.1
+ },
+ {
+  "song": "Track01906",
+  "onsets": 128,
+  "new": 0.844,
+  "old_a": 1.0,
+  "old_b": 1.0,
+  "bpm": 120.0
+ }
+]

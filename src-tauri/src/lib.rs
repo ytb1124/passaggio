@@ -53,6 +53,7 @@ fn start_python_job(
   mode: Option<String>,
   file_name: String,
   file_bytes: Vec<u8>,
+  beat_grid: Option<bool>,
 ) -> Result<String, String> {
   if kind != "transcribe" && kind != "separate" {
     return Err(format!("Unsupported backend job: {kind}"));
@@ -117,6 +118,10 @@ fn start_python_job(
 
   if let Some(mode) = mode {
     command.arg("--mode").arg(mode);
+    // Beat tracking writes the song's tempo map into the MIDI (note times are unchanged).
+    if beat_grid.unwrap_or(false) {
+      command.arg("--beat-grid");
+    }
   }
 
   let mut child = command

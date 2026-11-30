@@ -97,6 +97,10 @@ const COPY = {
     track: (n: number) => `Track ${n}`,
     guess: "guess",
     notes: (n: number) => `${n} notes`,
+    drums: "Drums",
+    snareSound: "snare hits play as",
+    snare: "Snare",
+    rim: "Rim click",
     rerender: "Make it again with these sounds",
     rerendering: "Playing it again...",
   },
@@ -131,6 +135,10 @@ const COPY = {
     track: (n: number) => `트랙 ${n}`,
     guess: "추정",
     notes: (n: number) => `노트 ${n}개`,
+    drums: "드럼",
+    snareSound: "스네어 소리",
+    snare: "스네어",
+    rim: "림 클릭",
     rerender: "이 소리로 다시 만들기",
     rerendering: "다시 연주하는 중...",
   },
@@ -489,6 +497,18 @@ export function StudioNextSteps({
                   </select>
                 </label>
               ))}
+              <label className="next-step-sound-row">
+                <span>
+                  {copy.drums} <small>{copy.snareSound}</small>
+                </span>
+                <select
+                  value={sounds.drums_snare ?? "snare"}
+                  onChange={(event) => setSounds((current) => ({ ...current, drums_snare: event.target.value }))}
+                >
+                  <option value="snare">{copy.snare}</option>
+                  <option value="rim">{copy.rim}</option>
+                </select>
+              </label>
               <button onClick={() => void playAgainWithSounds()} disabled={rerender.busy}>
                 {rerender.busy ? copy.rerendering : copy.rerender}
               </button>

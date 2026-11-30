@@ -729,10 +729,19 @@ def studio(
         raise RuntimeError("The studio demo needs dettato, which is not installed.")
     pitched = output_dir / "band_dettato.mid"
     _run([*dettato, str(accomp), str(pitched), "--device", os.environ.get("DETTATO_DEVICE", "auto")])
+    pitched = _add_missing_bass(pitched, Path(stems["bass"]), output_dir, progress)
 
     _emit(progress, 60, "Transcribing the drums...")
     adtof = _try_adtof(Path(stems["drums"]), output_dir, None)
     drums_midi = Path(adtof["midiPath"]) if adtof else pitched  # dettato's own drum track as fallback
+    if adtof:
+        # On some mixes (quiet drums under a crowd) ADTOF finds almost nothing while dettato hears the kit.
+        import pretty_midi
+
+        adtof_hits = sum(len(i.notes) for i in pretty_midi.PrettyMIDI(str(drums_midi)).instruments)
+        dettato_hits = sum(len(i.notes) for i in pretty_midi.PrettyMIDI(str(pitched)).instruments if i.is_drum)
+        if dettato_hits >= 20 and adtof_hits < 0.5 * dettato_hits:
+            drums_midi = pitched
 
     _emit(progress, 70, "Tracking beats...")
     beats_json = output_dir / "beats.json"
@@ -745,6 +754,7 @@ def studio(
                      "--stems", str(sep_dir), "--beats", str(beats_json), "--out", str(ctx_dir),
                      "--quantize", "0", "--no-regen"))
     drums_clean = ctx_dir / "drums_clean.mid"
+    drums_final = _merge_dettato_drums(drums_clean if drums_clean.exists() else drums_midi, pitched, output_dir)
 
     if is_video:  # the same part of the original video, for the result and the A/B switch
         original = output_dir / "original.mp4"
@@ -755,8 +765,98 @@ def studio(
             _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_media), "-c", "copy", "-movflags", "+faststart", str(original)])
     (output_dir / "studio_job.json").write_text(json.dumps({
         "start": round(start, 3), "duration": round(float(duration), 3) if duration else None, "video": is_video,
-        "drums": str(drums_clean if drums_clean.exists() else drums_midi)}))
+        "drums": str(drums_final), "pitched": str(pitched),
+        "default_sounds": _default_sounds(pitched, Path(stems["vocals"]))}))
     return _studio_render(output_dir, progress, sounds)
+
+
+# Sounds ADTOF has no class for (rim click) or often misses on live phone recordings (snare, clap):
+# GM pitch -> family. dettato's drum track hears them; they are added when ADTOF's output lacks them.
+DETTATO_DRUM_FAMILIES = {37: "rim", 38: "snare", 40: "snare", 39: "clap"}
+
+
+def _merge_dettato_drums(drums: Path, pitched: Path, output_dir: Path) -> Path:
+    """Add dettato's rim clicks, and its snares/claps when ADTOF found far fewer, to the drum MIDI."""
+    import pretty_midi
+
+    kit = pretty_midi.PrettyMIDI(str(drums))
+    if not kit.instruments:
+        return drums
+    have: dict[str, int] = {}
+    for inst in kit.instruments:
+        for n in inst.notes:
+            family = DETTATO_DRUM_FAMILIES.get(n.pitch)
+            if family:
+                have[family] = have.get(family, 0) + 1
+    extra: dict[str, list] = {}
+    for inst in pretty_midi.PrettyMIDI(str(pitched)).instruments:
+        if inst.is_drum:
+            for n in inst.notes:
+                family = DETTATO_DRUM_FAMILIES.get(n.pitch)
+                if family:
+                    extra.setdefault(family, []).append(n)
+    added = 0
+    target = next((i for i in kit.instruments if i.is_drum), kit.instruments[0])
+    for family, notes in extra.items():
+        if family == "rim" or have.get(family, 0) < 0.3 * len(notes):
+            target.notes.extend(notes)
+            added += len(notes)
+    if not added:
+        return drums
+    merged = output_dir / "drums_merged.mid"
+    kit.write(str(merged))
+    return merged
+
+
+def _default_sounds(pitched: Path, vocals_stem: Path) -> dict:
+    """Tracks to mute by default. When the song has a singer, dettato's "voice" tracks are the
+    singing leaking into the band mix; playing them would double the original vocals."""
+    import numpy as np
+    import pretty_midi
+    import soundfile as sf
+
+    audio, rate = sf.read(str(vocals_stem), dtype="float32", always_2d=True)
+    mono = audio.mean(1)
+    levels = [20 * np.log10(np.sqrt(np.mean(mono[i:i + rate // 2] ** 2)) + 1e-9) for i in range(0, len(mono) - rate // 2, rate // 2)]
+    if not levels or np.mean(np.array(levels) > -40) < 0.3:
+        return {}
+    band = pretty_midi.PrettyMIDI(str(pitched))
+    return {str(i): "off" for i, inst in enumerate(band.instruments) if not inst.is_drum and 52 <= inst.program <= 54}
+
+
+def _add_missing_bass(pitched: Path, bass_stem: Path, output_dir: Path, progress: ProgressCallback | None) -> Path:
+    """dettato sometimes returns no bass track although the bass stem clearly plays (seen on live videos).
+    Then the bass stem goes through Bass mode and is added as its own track (band.mid)."""
+    import numpy as np
+    import pretty_midi
+    import soundfile as sf
+
+    band = pretty_midi.PrettyMIDI(str(pitched))
+    if any(32 <= inst.program < 40 for inst in band.instruments if not inst.is_drum):
+        return pitched
+    audio, rate = sf.read(str(bass_stem), dtype="float32", always_2d=True)
+    mono = audio.mean(1)
+    hop = rate // 2
+    levels = [20 * np.log10(np.sqrt(np.mean(mono[i:i + hop] ** 2)) + 1e-9) for i in range(0, len(mono) - hop, hop)]
+    if not levels or np.mean(np.array(levels) > -40) < 0.3:
+        return pitched  # no real bass playing
+    _emit(progress, 50, "Transcribing the bass...")
+    try:
+        (output_dir / "bass_track").mkdir(parents=True, exist_ok=True)
+        bass = run_bass_mode(bass_stem, output_dir / "bass_track", None)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as error:
+        print(f"Bass fallback failed ({error}); keeping dettato's tracks.", file=sys.stderr)
+        return pitched
+    track = pretty_midi.Instrument(program=33, name="electric bass")
+    for inst in pretty_midi.PrettyMIDI(bass["midiPath"]).instruments:
+        if not inst.is_drum:
+            track.notes.extend(inst.notes)
+    if not track.notes:
+        return pitched
+    band.instruments.insert(0, track)
+    merged = output_dir / "band.mid"
+    band.write(str(merged))
+    return merged
 
 
 def studio_rerender(output_dir: Path, sounds: dict | None = None, progress: ProgressCallback | None = None) -> dict:
@@ -771,7 +871,7 @@ def studio_rerender(output_dir: Path, sounds: dict | None = None, progress: Prog
 def _studio_render(output_dir: Path, progress: ProgressCallback | None, sounds: dict | None) -> dict:
     job = json.loads((output_dir / "studio_job.json").read_text())
     sep_dir = output_dir / "sep"
-    pitched = output_dir / "band_dettato.mid"
+    pitched = Path(job.get("pitched") or output_dir / "band_dettato.mid")
     band_grid = output_dir / "band_dettato_grid.mid"
     mix = output_dir / "mix.wav"
     _emit(progress, 82, "Playing it back with samples...")
@@ -781,8 +881,9 @@ def _studio_render(output_dir: Path, progress: ProgressCallback | None, sounds: 
                "--stems", str(sep_dir), "--out", str(render_dir), "--light-samples", str(light_samples_dir())]
     studio_dir = studio_samples_dir()
     command += ["--studio-samples", str(studio_dir) if studio_dir is not None else ""]
-    if sounds:
-        command += ["--sounds", json.dumps({str(k): v for k, v in sounds.items()})]
+    chosen = {**job.get("default_sounds", {}), **{str(k): v for k, v in (sounds or {}).items()}}
+    if chosen:
+        command += ["--sounds", json.dumps(chosen)]
     completed = _run(_script_cmd(*[str(c) for c in command]))
     info = _last_json_line(completed.stdout)
     audio = render_dir / "studio_mix.wav"

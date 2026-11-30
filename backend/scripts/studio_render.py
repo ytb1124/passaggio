@@ -587,6 +587,11 @@ def main():
             tracks[sound] = render_sfz(Sfz(SAMPLES / BASS_CANDIDATES[best]), notes, n)
     dm = pretty_midi.PrettyMIDI(a.drums)
     drum_notes = [x for i in dm.instruments if i.is_drum for x in i.notes]
+    if overrides.get("drums_snare") == "rim":  # the transcriber's "snare" is a rim click in this song
+        for note in drum_notes:
+            if note.pitch in (38, 40):
+                note.pitch = 37
+    tone["drums_snare"] = overrides.get("drums_snare", "snare")
     tracks["drums"] = render_light_drums(light, drum_notes, n) if light is not None else render_drums(drum_notes, n)
 
     if stems:  # EQ로 소리 성격을 원본 스템 쪽으로(부분 적용)

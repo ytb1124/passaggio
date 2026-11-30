@@ -196,16 +196,14 @@ def _try_yourmt3(
 
 
 def _dettato_cmd() -> list[str] | None:
-    """dettato command: the isolated venv from source, or the bundled worker in the desktop app
-    (dist/passaggio-dettato, packaging/passaggio-dettato.spec). None if neither exists."""
+    """dettato command: the isolated venv from source; in the desktop app, the main sidecar itself
+    (dettato and its weights are bundled by packaging/passaggio-backend.spec and run on the sidecar's
+    torch — same notes as the venv on 3/3 test clips, 2026-11-30). None if neither is available."""
     py = _isolated_py(".venv-dettato")
     if py is not None and DETTATO_SCRIPT_PATH.exists():
         return [py, str(DETTATO_SCRIPT_PATH)]
-    if getattr(sys, "frozen", False):
-        sidecar_dir = Path(sys.executable).resolve().parent
-        worker = sidecar_dir.parent / "passaggio-dettato" / "passaggio-dettato"
-        if worker.exists():
-            return [str(worker)]
+    if getattr(sys, "frozen", False) and DETTATO_SCRIPT_PATH.exists():
+        return [sys.executable, str(DETTATO_SCRIPT_PATH)]
     return None
 
 

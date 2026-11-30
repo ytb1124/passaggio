@@ -44,6 +44,7 @@ for package in (
     "numba",
     "llvmlite",
     "beat_this",
+    "dettato",
     "rotary_embedding_torch",
     "einops",
 ):
@@ -62,6 +63,23 @@ beat_this_ckpt = Path.home() / ".cache/torch/hub/checkpoints/beat_this-final0.ck
 if not beat_this_ckpt.exists():
     raise SystemExit(f"Beat This! checkpoint missing: {beat_this_ckpt}")
 datas.append((str(beat_this_ckpt), "models"))
+
+# dettato (Apache-2.0) runs inside this sidecar on its torch (2026-11-30: same notes as its own venv on
+# 3/3 test clips), so it does not need a second torch. Its four weight repos are copied from the local
+# Hugging Face cache under their real names (the cache stores symlinks to hashed blobs) and loaded via
+# DETTATO_WEIGHTS (backend/scripts/dettato_transcribe.py). Needs `pip install --no-deps dettato==2.0.0`
+# in .venv-backend.
+import shutil
+
+dettato_stage = ROOT / "build" / "dettato-weights"
+for repo in ("dettato", "dettato-evidence", "dettato-grouper", "dettato-drums"):
+    snapshots = sorted((Path.home() / ".cache/huggingface/hub" / f"models--kobimusic--{repo}" / "snapshots").glob("*"))
+    if not snapshots:
+        raise SystemExit(f"dettato weights missing from the Hugging Face cache: kobimusic/{repo}")
+    (dettato_stage / repo).mkdir(parents=True, exist_ok=True)
+    for file in snapshots[-1].iterdir():
+        shutil.copyfile(file.resolve(), dettato_stage / repo / file.name)
+    datas.append((str(dettato_stage / repo), f"models/dettato-weights/{repo}"))
 
 # Demucs resolves HT-Demucs through the Hugging Face cache. Include the cache
 # files as regular files so the sidecar can run offline without relying on a

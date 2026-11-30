@@ -7,6 +7,7 @@ same functions directly.
 
 from pathlib import Path
 from uuid import uuid4
+import json
 import os
 import shutil
 import subprocess
@@ -306,6 +307,20 @@ async def drums(
     return {"jobId": job_id}
 
 
+def _web_studio_result(result: dict) -> dict:
+    """Local paths in a studio result become /outputs URLs; the job folder becomes its job id."""
+    web_result = dict(result)
+    job_dir = Path(web_result.pop("jobDir")).resolve()
+    web_result["studioJobId"] = job_dir.name
+    for key in ("audioPath", "videoPath", "midiPath", "originalAudioPath", "originalVideoPath"):
+        path = web_result.pop(key, None)
+        if path:
+            relative = Path(path).resolve().relative_to(job_dir).as_posix()
+            # Cache-buster: a re-render writes new sound into the same file names.
+            web_result[key.replace("Path", "Url")] = f"{output_url(job_dir.name, relative)}?v={uuid4().hex[:8]}"
+    return web_result
+
+
 def process_studio_job(job_id: str, input_media: Path, stems_dir: Path | None = None,
                        start: float = 0.0, duration: float | None = None):
     """Studio version demo (pipeline.studio): local paths become /outputs URLs."""
@@ -314,13 +329,7 @@ def process_studio_job(job_id: str, input_media: Path, stems_dir: Path | None = 
         result = pipeline.studio(input_media=input_media, output_dir=job_output_dir,
                                  progress=_progress_callback(job_id), stems_dir=stems_dir,
                                  start=start, duration=duration)
-        web_result = dict(result)
-        for key in ("audioPath", "videoPath", "midiPath", "originalAudioPath", "originalVideoPath"):
-            path = web_result.pop(key, None)
-            if path:
-                relative = Path(path).resolve().relative_to(job_output_dir.resolve()).as_posix()
-                web_result[key.replace("Path", "Url")] = output_url(job_id, relative)
-        update_job(job_id, progress=100, status="Done.", result=web_result)
+        update_job(job_id, progress=100, status="Done.", result=_web_studio_result(result))
     except subprocess.CalledProcessError as error:
         update_job(job_id, progress=100, status="Error.", error=_subprocess_error(error))
     except Exception as error:
@@ -360,6 +369,30 @@ async def studio(
     threading.Thread(target=process_studio_job,
                      args=(job_id, input_media, stems_dir, seconds(start) or 0.0, seconds(duration)),
                      daemon=True).start()
+    return {"jobId": job_id}
+
+
+@app.post("/api/studio/{studio_job_id}/rerender")
+async def studio_rerender(studio_job_id: str, sounds: str = Form("{}")):
+    """Play an earlier studio version again with other sounds per track ({"<track index>": sound})."""
+    source = JOBS.get(studio_job_id)
+    if not source or source.get("mode") != "studio" or not source.get("result"):
+        return {"error": "That studio version is not available any more. Make it again."}
+    try:
+        chosen = {str(k): str(v) for k, v in json.loads(sounds or "{}").items()}
+    except (ValueError, AttributeError):
+        return {"error": "Sounds must be a JSON object."}
+    job_id = str(uuid4())
+    JOBS[job_id] = {"jobId": job_id, "mode": "studio-rerender", "progress": 0, "status": "Queued.", "error": None, "result": None}
+
+    def work():
+        try:
+            result = pipeline.studio_rerender(OUTPUT_DIR / studio_job_id, chosen, progress=_progress_callback(job_id))
+            update_job(job_id, progress=100, status="Done.", result=_web_studio_result(result))
+        except Exception as error:
+            update_job(job_id, progress=100, status="Error.", error=str(error))
+
+    threading.Thread(target=work, daemon=True).start()
     return {"jobId": job_id}
 
 

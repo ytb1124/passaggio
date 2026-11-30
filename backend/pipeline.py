@@ -672,6 +672,7 @@ def studio(
     stems_dir: Path | None = None,
     start: float = 0.0,
     duration: float | None = None,
+    sounds: dict | None = None,
 ) -> dict:
     """Demo: fancam (video or audio) -> studio version. Separate, transcribe the band with dettato,
     drums with ADTOF, play it back with samples and put the original vocals on top.
@@ -745,36 +746,64 @@ def studio(
                      "--quantize", "0", "--no-regen"))
     drums_clean = ctx_dir / "drums_clean.mid"
 
-    _emit(progress, 82, "Playing it back with samples...")
-    render_dir = output_dir / "render"
-    command = [STUDIO_RENDER_SCRIPT_PATH, "--pitched", str(pitched), "--drums", str(drums_clean if drums_clean.exists() else drums_midi),
-               "--vocals", stems["vocals"], "--ref", str(mix), "--ref-accomp", str(accomp), "--stems", str(sep_dir),
-               "--out", str(render_dir), "--light-samples", str(light_samples_dir())]
-    studio_dir = studio_samples_dir()
-    command += ["--studio-samples", str(studio_dir) if studio_dir is not None else ""]
-    completed = _run(_script_cmd(*[str(c) for c in command]))
-    info = _last_json_line(completed.stdout)
-    audio = render_dir / "studio_mix.wav"
-
-    result = {
-        "mode": "studio",
-        "audioPath": str(audio.resolve()),
-        "audioFileName": "studio_mix.wav",
-        "midiPath": str((band_grid if band_grid.exists() else pitched).resolve()),
-        "midiFileName": (band_grid if band_grid.exists() else pitched).name,
-        "samples": info.get("samples", "app"),
-        "demo": True,
-    }
-    result.update({"start": round(start, 3), "duration": round(float(duration), 3) if duration else None,
-                   "originalAudioPath": str(mix.resolve())})
-    if is_video:
-        _emit(progress, 93, "Putting the new sound on the video...")
+    if is_video:  # the same part of the original video, for the result and the A/B switch
         original = output_dir / "original.mp4"
         if start > 0 or duration:  # cut the same part, re-encoded so it starts exactly there
             _run([_ffmpeg(), "-v", "error", "-y", *window, "-i", str(input_media), "-c:v", "libx264", "-preset", "veryfast",
                   "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(original)])
         else:
             _run([_ffmpeg(), "-v", "error", "-y", "-i", str(input_media), "-c", "copy", "-movflags", "+faststart", str(original)])
+    (output_dir / "studio_job.json").write_text(json.dumps({
+        "start": round(start, 3), "duration": round(float(duration), 3) if duration else None, "video": is_video,
+        "drums": str(drums_clean if drums_clean.exists() else drums_midi)}))
+    return _studio_render(output_dir, progress, sounds)
+
+
+def studio_rerender(output_dir: Path, sounds: dict | None = None, progress: ProgressCallback | None = None) -> dict:
+    """Play an earlier studio version again with other sounds per track. Reuses its transcription
+    and stems, so it only takes the rendering time (seconds, not minutes)."""
+    output_dir = Path(output_dir)
+    if not (output_dir / "studio_job.json").exists():
+        raise FileNotFoundError("That studio version is not available any more. Make it again.")
+    return _studio_render(output_dir, progress, sounds)
+
+
+def _studio_render(output_dir: Path, progress: ProgressCallback | None, sounds: dict | None) -> dict:
+    job = json.loads((output_dir / "studio_job.json").read_text())
+    sep_dir = output_dir / "sep"
+    pitched = output_dir / "band_dettato.mid"
+    band_grid = output_dir / "band_dettato_grid.mid"
+    mix = output_dir / "mix.wav"
+    _emit(progress, 82, "Playing it back with samples...")
+    render_dir = output_dir / "render"
+    command = [STUDIO_RENDER_SCRIPT_PATH, "--pitched", str(pitched), "--drums", job["drums"],
+               "--vocals", str(sep_dir / "vocals.wav"), "--ref", str(mix), "--ref-accomp", str(output_dir / "accomp.wav"),
+               "--stems", str(sep_dir), "--out", str(render_dir), "--light-samples", str(light_samples_dir())]
+    studio_dir = studio_samples_dir()
+    command += ["--studio-samples", str(studio_dir) if studio_dir is not None else ""]
+    if sounds:
+        command += ["--sounds", json.dumps({str(k): v for k, v in sounds.items()})]
+    completed = _run(_script_cmd(*[str(c) for c in command]))
+    info = _last_json_line(completed.stdout)
+    audio = render_dir / "studio_mix.wav"
+
+    result = {
+        "mode": "studio",
+        "jobDir": str(output_dir.resolve()),
+        "audioPath": str(audio.resolve()),
+        "audioFileName": "studio_mix.wav",
+        "midiPath": str((band_grid if band_grid.exists() else pitched).resolve()),
+        "midiFileName": (band_grid if band_grid.exists() else pitched).name,
+        "samples": info.get("samples", "app"),
+        "parts": info.get("parts", []),
+        "demo": True,
+        "start": job["start"],
+        "duration": job["duration"],
+        "originalAudioPath": str(mix.resolve()),
+    }
+    if job["video"]:
+        _emit(progress, 93, "Putting the new sound on the video...")
+        original = output_dir / "original.mp4"
         video = output_dir / "studio_version.mp4"
         _run([_ffmpeg(), "-v", "error", "-y", "-i", str(original), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
               "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest", "-movflags", "+faststart", str(video)])

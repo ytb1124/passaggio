@@ -1599,3 +1599,26 @@ select {
   font-size: 13px;
   background: rgba(241, 243, 246, 0.8);
 }
+
+.next-step-sounds {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(241, 243, 246, 0.8);
+}
+
+.next-step-sound-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #101827;
+  font-size: 13px;
+}
+
+.next-step-sound-row small {
+  color: #647084;
+  font-size: 12px;
+}

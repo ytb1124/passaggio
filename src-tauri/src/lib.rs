@@ -110,6 +110,21 @@ fn start_studio_from_stems(
   spawn_job(app, "studio".to_string(), None, None, Some(source), extra, None)
 }
 
+/// Play an earlier studio version again with other sounds per track (`sounds` is JSON
+/// {"<track index>": sound}). The job folder must be one of this app's own.
+#[tauri::command]
+fn start_studio_rerender(app: AppHandle, job_dir: String, sounds: String) -> Result<String, String> {
+  let root = fs::canonicalize(std::env::temp_dir().join("passaggio"))
+    .map_err(|error| format!("No earlier studio version found: {error}"))?;
+  let dir = fs::canonicalize(&job_dir)
+    .ok()
+    .filter(|resolved| resolved.starts_with(&root))
+    .ok_or("That studio version is not available any more. Make it again.")?;
+  serde_json::from_str::<Value>(&sounds).map_err(|_| "Sounds must be a JSON object.".to_string())?;
+  let extra: Vec<OsString> = vec!["--job-dir".into(), dir.into_os_string(), "--sounds".into(), sounds.into()];
+  spawn_job(app, "studio-rerender".to_string(), None, None, None, extra, None)
+}
+
 /// Download and unpack the studio sample pack (backend/pipeline.py install_studio_samples).
 #[tauri::command]
 fn start_install_samples(app: AppHandle) -> Result<String, String> {
@@ -126,7 +141,7 @@ fn spawn_job(
   beat_grid: Option<bool>,
 ) -> Result<String, String> {
   // "studio" is the fancam -> studio version demo (backend/pipeline.py studio()).
-  if !matches!(kind.as_str(), "transcribe" | "separate" | "studio" | "install-samples") {
+  if !matches!(kind.as_str(), "transcribe" | "separate" | "studio" | "studio-rerender" | "install-samples") {
     return Err(format!("Unsupported backend job: {kind}"));
   }
 
@@ -187,7 +202,7 @@ fn spawn_job(
     .env("PYTHONUNBUFFERED", "1")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-  if kind != "install-samples" {
+  if kind != "install-samples" && kind != "studio-rerender" {
     let input_path = input_path.ok_or("This job needs an input file.")?;
     command.arg("--input").arg(&input_path).arg("--output-dir").arg(&output_dir);
   }
@@ -265,6 +280,7 @@ pub fn run() {
       start_python_job,
       start_raw_job,
       start_studio_from_stems,
+      start_studio_rerender,
       start_install_samples
     ])
     .setup(|app| {

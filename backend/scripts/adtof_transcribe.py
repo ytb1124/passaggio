@@ -32,6 +32,8 @@ def main() -> int:
     ap.add_argument("input", type=Path)
     ap.add_argument("output", type=Path)
     ap.add_argument("--weights", type=Path, help="파인튜닝 가중치(eval/adtof_finetune). 생략하면 공개 adtofAll fold 0")
+    ap.add_argument("--snare-threshold", type=float, default=None,
+                    help="snare peak-picking threshold (model default 0.24); lower finds quieter snares")
     args = ap.parse_args()
 
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
@@ -45,6 +47,10 @@ def main() -> int:
         raise RuntimeError("ADTOF weights failed to load")
     if args.weights:
         model.model.load_weights(str(args.weights))
+    if args.snare_threshold is not None:  # class order: kick, snare, tom, hi-hat, cymbal
+        thresholds = list(hparams["peakThreshold"])
+        thresholds[1] = args.snare_threshold
+        hparams["peakThreshold"] = thresholds
 
     with tempfile.TemporaryDirectory() as tmp:
         src_dir = Path(tmp) / "in"

@@ -756,6 +756,8 @@ def studio(
                      "--quantize", "0", "--no-regen"))
     drums_clean = ctx_dir / "drums_clean.mid"
     drums_final = _merge_dettato_drums(drums_clean if drums_clean.exists() else drums_midi, pitched, output_dir)
+    if adtof:
+        drums_final = _add_mix_snares(drums_final, mix, output_dir)
 
     if is_video:  # the same part of the original video, for the result and the A/B switch
         original = output_dir / "original.mp4"
@@ -807,6 +809,44 @@ def _merge_dettato_drums(drums: Path, pitched: Path, output_dir: Path) -> Path:
     merged = output_dir / "drums_merged.mid"
     kit.write(str(merged))
     return merged
+
+
+def _add_mix_snares(drums: Path, mix: Path, output_dir: Path) -> Path:
+    """On phone recordings the separated drum stem keeps little of the snare, so ADTOF on the stem
+    finds few. ADTOF was trained on full mixes; on the mix it hears more of them. Add those snares
+    where the kit has no snare, rim or clap yet (the stem pass stays the more exact one)."""
+    import numpy as np
+    import pretty_midi
+
+    cmd = _adtof_cmd()
+    if cmd is None:
+        return drums
+    mix_midi = output_dir / "drums_adtof_mix.mid"
+    try:
+        _run([*cmd, str(mix), str(mix_midi)])
+    except (subprocess.CalledProcessError, OSError) as error:
+        print(f"ADTOF on the mix failed ({error}); keeping the stem drums.", file=sys.stderr)
+        return drums
+    if not mix_midi.exists():
+        return drums
+    kit = pretty_midi.PrettyMIDI(str(drums))
+    target = next((i for i in kit.instruments if i.is_drum), kit.instruments[0] if kit.instruments else None)
+    if target is None:
+        return drums
+    have = np.array([n.start for i in kit.instruments for n in i.notes if n.pitch in DETTATO_DRUM_FAMILIES])
+    velocities = [n.velocity for i in kit.instruments for n in i.notes if n.pitch in (38, 40)]
+    velocity = int(np.median(velocities)) if velocities else 90
+    added = 0
+    for inst in pretty_midi.PrettyMIDI(str(mix_midi)).instruments:
+        for n in inst.notes:
+            if n.pitch == 38 and (len(have) == 0 or np.min(np.abs(have - n.start)) > 0.06):
+                target.notes.append(pretty_midi.Note(velocity=velocity, pitch=38, start=n.start, end=n.start + 0.1))
+                added += 1
+    if not added:
+        return drums
+    out = output_dir / "drums_with_mix_snares.mid"
+    kit.write(str(out))
+    return out
 
 
 def _default_sounds(pitched: Path, vocals_stem: Path) -> dict:

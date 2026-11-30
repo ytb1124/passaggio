@@ -19,8 +19,8 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-app-sans);
+  --font-mono: var(--font-app-mono);
 }
 
 * {
@@ -31,7 +31,7 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-app-sans), "Apple SD Gothic Neo", sans-serif;
   min-height: 100vh;
 }
 
@@ -1448,4 +1448,93 @@ select {
     border-left: 0;
     border-top: 1px solid rgba(75, 85, 99, 0.14);
   }
+}
+
+/* Studio version demo panel (app/studio-demo.tsx) */
+.studio-demo-notice {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  border-radius: 14px;
+  color: #7c4a03;
+  font-size: 12px;
+  line-height: 1.45;
+  background: rgba(254, 243, 199, 0.6);
+}
+
+.studio-demo-trigger {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  cursor: pointer;
+  border: 1px solid rgba(0, 122, 255, 0.24);
+  border-radius: 16px;
+  color: #101827;
+  background: rgba(255, 255, 255, 0.68);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.studio-demo-trigger:hover {
+  border-color: rgba(0, 122, 255, 0.42);
+  background: rgba(255, 255, 255, 0.82);
+}
+
+.studio-demo-trigger.is-disabled {
+  cursor: wait;
+  opacity: 0.66;
+  pointer-events: none;
+}
+
+.studio-demo-trigger strong {
+  font-size: 15px;
+}
+
+.studio-demo-trigger small,
+.studio-demo-hint {
+  margin: 0;
+  color: #647084;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.studio-demo-hint code {
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.studio-demo-progress p,
+.studio-demo-done {
+  margin: 0 0 6px;
+  color: #101827;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.studio-demo-error {
+  margin: 0;
+  color: #b42318;
+  font-size: 12px;
+}
+
+.studio-demo-result {
+  display: grid;
+  gap: 8px;
+}
+
+.studio-demo-result video,
+.studio-demo-result audio {
+  width: 100%;
+  border-radius: 12px;
+}
+
+.studio-demo-result video {
+  max-height: 320px;
+  background: #000;
+}
+
+.studio-demo-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 13px;
 }

@@ -117,3 +117,48 @@ export function runDesktopTranscription(
 export function runDesktopSeparation(file: File, onProgress?: DesktopProgressHandler) {
   return runPythonJob<DesktopSeparationResult>({ kind: "separate", file }, onProgress);
 }
+
+export type DesktopStudioResult = {
+  mode: "studio";
+  audioPath: string;
+  audioFileName: string;
+  videoPath?: string;
+  videoFileName?: string;
+  midiPath: string;
+  midiFileName: string;
+  /** "studio" when the downloaded studio sample pack was used, "app" for the built-in samples. */
+  samples: "app" | "studio";
+};
+
+/**
+ * Studio demo (fancam -> studio version). The file goes to the backend as raw bytes
+ * (a video is too large for the JSON array used by the other jobs), and only events
+ * from this job are accepted.
+ */
+export async function runDesktopStudio(file: File, onProgress?: DesktopProgressHandler) {
+  const ext = (file.name.split(".").pop() ?? "mp4").replace(/[^a-z0-9]/gi, "").slice(0, 8) || "mp4";
+  let jobId: string | undefined;
+  let unlisten: UnlistenFn | undefined;
+  try {
+    return await new Promise<DesktopStudioResult>(async (resolve, reject) => {
+      try {
+        unlisten = await listen<{ job_id: string; event: BackendEvent["event"] & Partial<DesktopStudioResult> }>(
+          "passaggio://backend-event",
+          ({ payload }) => {
+            if (jobId && payload.job_id !== jobId) return;
+            const message = payload.event;
+            if (message?.type === "progress") onProgress?.(message.progress ?? 0, message.status ?? "");
+            if (message?.type === "error") reject(new Error(message.error || "Studio demo failed."));
+            if (message?.type === "completed") resolve(message as unknown as DesktopStudioResult);
+          }
+        );
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        jobId = await invoke<string>("start_studio_job", bytes, { headers: { "x-file-ext": ext } });
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  } finally {
+    unlisten?.();
+  }
+}

@@ -55,6 +55,13 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=0, help="CPU 스레드 수(0 = torch 기본값)")
     a = ap.parse_args()
 
+    import os
+    import sys
+
+    if getattr(sys, "frozen", False) and not os.environ.get("DETTATO_WEIGHTS"):
+        # Desktop app: weights ship inside the bundle (packaging/passaggio-dettato.spec), so no download.
+        os.environ["DETTATO_WEIGHTS"] = os.path.join(getattr(sys, "_MEIPASS", ""), "models", "dettato-weights")
+
     import torch
     from dettato.pipeline import Dettato
 

@@ -55,7 +55,39 @@ fn start_python_job(
   file_bytes: Vec<u8>,
   beat_grid: Option<bool>,
 ) -> Result<String, String> {
-  if kind != "transcribe" && kind != "separate" {
+  spawn_job(app, kind, mode, file_name, &file_bytes, beat_grid)
+}
+
+/// Studio demo: the video/audio arrives as a raw binary body (a video is too large for a JSON
+/// number array). The `x-file-ext` header carries the file extension (ASCII only).
+#[tauri::command]
+fn start_studio_job(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+  let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+    return Err("The studio demo expects the file as raw bytes.".to_string());
+  };
+  let ext: String = request
+    .headers()
+    .get("x-file-ext")
+    .and_then(|value| value.to_str().ok())
+    .unwrap_or("mp4")
+    .chars()
+    .filter(|c| c.is_ascii_alphanumeric())
+    .take(8)
+    .collect();
+  let file_name = format!("input.{}", if ext.is_empty() { "mp4" } else { ext.as_str() });
+  spawn_job(app, "studio".to_string(), None, file_name, bytes, None)
+}
+
+fn spawn_job(
+  app: AppHandle,
+  kind: String,
+  mode: Option<String>,
+  file_name: String,
+  file_bytes: &[u8],
+  beat_grid: Option<bool>,
+) -> Result<String, String> {
+  // "studio" is the fancam -> studio version demo (backend/pipeline.py studio()).
+  if kind != "transcribe" && kind != "separate" && kind != "studio" {
     return Err(format!("Unsupported backend job: {kind}"));
   }
 
@@ -184,7 +216,7 @@ fn start_python_job(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    .invoke_handler(tauri::generate_handler![start_python_job])
+    .invoke_handler(tauri::generate_handler![start_python_job, start_studio_job])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(

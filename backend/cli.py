@@ -110,6 +110,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="bass 전용: 오디오 f0로 피치 벤드(±2반음)를 기록한다(opt-in)",
     )
 
+    studio_parser = subparsers.add_parser(
+        "studio", help="Demo: fancam video/audio -> studio version (separate, transcribe, re-play)"
+    )
+    studio_parser.add_argument("--input", required=True, type=Path)
+    studio_parser.add_argument("--output-dir", required=True, type=Path)
+
     separate_parser = subparsers.add_parser(
         "separate", help="Separate audio into Demucs stems"
     )
@@ -136,6 +142,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             pitch_bend=args.pitch_bend,
         )
 
+    if args.command == "studio":
+        return pipeline.studio(input_media=input_audio, output_dir=output_dir, progress=progress_event)
+
     return pipeline.separate(
         input_audio=input_audio,
         output_dir=output_dir,
@@ -158,6 +167,8 @@ def main() -> int:
                     "device": result.get("device"),
                 }
             )
+        elif args.command == "studio":
+            emit({"type": "completed", **result})
         else:
             completed = {
                 "type": "completed",

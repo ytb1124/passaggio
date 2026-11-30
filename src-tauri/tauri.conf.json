@@ -37,6 +37,8 @@
     "resources": [
       "../dist/passaggio-backend",
       "../dist/passaggio-adtof",
+      "../dist/passaggio-dettato",
+      "../public/samples",
       "resources/ffmpeg"
     ],
     "icon": [

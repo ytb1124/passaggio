@@ -15,6 +15,7 @@ import {
   type BendPoint,
   type SampleInstrumentKey,
 } from "./lib/sampler";
+import { StudioDemoPanel } from "./studio-demo";
 
 type ModeType = "piano" | "bass" | "drums" | "general";
 type Language = "en" | "ko";
@@ -2872,7 +2873,7 @@ export default function Home() {
     return (
       <main
         className="logic-daw stem-mixer-page"
-        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "sans-serif" }}
+        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "inherit" }}
       >
         <header className="logic-daw-header">
           <div className="workspace-brand">
@@ -3091,7 +3092,7 @@ export default function Home() {
     return (
       <main
         className="logic-daw passaggio-onboarding"
-        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "sans-serif" }}
+        style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "inherit" }}
       >
         <section className="mode-launcher" style={glassPanelStyle}>
           <div className="language-switch" role="group" aria-label="Language">
@@ -3168,6 +3169,7 @@ export default function Home() {
               </button>
             </div>
           </div>
+          <StudioDemoPanel language={language} />
           <p className="mode-launcher-footnote">{copy.chooseWorkspace}</p>
         </section>
         {isSeparatingStems && (
@@ -3194,7 +3196,7 @@ export default function Home() {
   return (
     <main
       className="logic-daw"
-      style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "sans-serif" }}
+      style={{ padding: "32px clamp(18px, 4vw, 56px)", fontFamily: "inherit" }}
       >
       <header className="logic-daw-header">
         <div className="workspace-brand">
@@ -3782,7 +3784,7 @@ export default function Home() {
                         : "rgba(255, 255, 255, 0.72)",
                       color: black ? "#ffffff" : drumName ? "#17202e" : "#7a8798",
                       fontSize: mode === "drums" ? 9 : 10,
-                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      fontFamily: "var(--font-app-mono), ui-monospace, Menlo, monospace",
                       whiteSpace: "nowrap",
                     }}
                   >

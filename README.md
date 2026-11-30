@@ -6,12 +6,14 @@ The interface is a Next.js app. The processing runs in a FastAPI service that ca
 
 ## What it does
 
-- Upload an audio file and choose a transcription mode.
+- Upload a song or a video. It is split into vocals, drums, bass and the rest, which you can play, download, or turn into MIDI.
+- Or upload a recording of a single instrument and choose a transcription mode.
 - Piano transcription with Transkun and an audio-guided sustain repair pass.
-- General transcription with Basic Pitch, or YourMT3+ as an optional backend.
+- General transcription with dettato: one MIDI track per instrument (guitar, keys, strings and so on) plus a drum track. Basic Pitch is the fallback, and YourMT3+ is an optional backend.
 - Bass transcription with a Basic Pitch and audio-timing hybrid pass, or YourMT3+ as an optional backend.
 - Drum transcription on a separated drum stem with ADTOF, with velocity taken from each drum class's own frequency band. The in-house E-GMD classifier remains as a fallback and as an option.
-- Optional beat grid: Beat This! tracks beats and downbeats, the MIDI file gets a per-beat tempo map and time signature, and notes can be pulled toward a 16th-note grid with an adjustable strength (default 0, so note times stay as played).
+- Beat grid: Beat This! tracks beats and downbeats, the MIDI file gets a per-beat tempo map and time signature, and notes can be pulled toward a 16th-note grid with an adjustable strength (default 0, so note times stay as played). The app asks for it on every conversion, so the editor's bar lines and snapping follow the song.
+- Studio version (demo): the band from a song or a live video is transcribed and played again with clean samples, with the original vocals on top. You can make a 30-second preview first and switch between the original and the new sound at the same spot. Results can be rough; simple four-piece band songs work best.
 - Optional bass pitch bends: slides and bends are written as MIDI pitch bend (±2 semitones) from the pYIN pitch curve, only where the pitch actually moves.
 - Full stem separation through Demucs, with selectable model and device reporting.
 - Preview and edit the generated MIDI in a piano-roll workspace.
@@ -37,14 +39,18 @@ The web API exposes these jobs:
 | `POST /api/transcribe` | Piano, bass, drums, or general MIDI conversion |
 | `POST /api/separate` | Demucs stem separation |
 | `POST /api/drums` | Drum-focused conversion with optional separation |
+| `POST /api/studio` | Studio version demo, from a file or from an earlier `/api/separate` job (`separateJobId`, optional `start` and `duration`) |
+| `POST /api/studio-samples/install` | Download and unpack the optional studio sample pack |
 | `GET /api/jobs/{job_id}` | Progress and result polling |
+
+All upload endpoints also accept video files; the soundtrack is used.
 
 `/api/transcribe` and `/api/drums` accept an optional `backend` field:
 
 | Mode | Backends | Default |
 | --- | --- | --- |
 | `bass` | `basicpitch`, `yourmt3`, `yourmt3_hybrid` | `basicpitch` |
-| `general` | `basicpitch`, `yourmt3` | `basicpitch` |
+| `general` | `dettato`, `basicpitch`, `yourmt3` | `dettato` |
 | `drums` | `adtof`, `egmd` | `adtof` |
 
 The result reports the engine that actually ran as `backend`. If an optional model is not installed, the job falls back to the built-in engine (`basicpitch` or `egmd`) instead of failing.
@@ -91,7 +97,7 @@ YourMT3+ and ADTOF need dependency stacks that conflict with the main backend en
 bash backend/scripts/setup_isolated_models.sh
 ```
 
-This creates `.venv-yourmt3/`, `.venv-adtof/` and `third_party/`, all ignored by git. Without them, drums fall back to the E-GMD classifier and the note modes use Basic Pitch.
+This creates `.venv-yourmt3/`, `.venv-adtof/`, `.venv-dettato/` and `third_party/`, all ignored by git. Without them, drums fall back to the E-GMD classifier and the note modes use Basic Pitch.
 
 ### Desktop build
 
@@ -103,13 +109,15 @@ npm run tauri:dev     # development window
 npm run tauri:build   # .app and .dmg under src-tauri/target/release/bundle/
 ```
 
-The desktop bridge reports transcription progress through Tauri events and keeps generated files local to the job. The sidecar bundles Transkun, Basic Pitch, HT-Demucs, Beat This! and the in-house classifiers. ADTOF ships as a second bundled worker (`packaging/passaggio-adtof.spec`, built from `.venv-adtof`), so the desktop app uses the same default drum model as the web backend. YourMT3+ is not bundled; it is optional and not a default.
+The desktop bridge reports transcription progress through Tauri events and keeps generated files local to the job. The sidecar bundles Transkun, Basic Pitch, HT-Demucs, Beat This!, dettato and the in-house classifiers. dettato runs on the sidecar's own PyTorch, so install it into the backend environment without its dependencies before building the sidecar: `.venv-backend/bin/pip install --no-deps dettato==2.0.0`. ADTOF ships as a second bundled worker (`packaging/passaggio-adtof.spec`, built from `.venv-adtof`), so the desktop app uses the same default drum model as the web backend. YourMT3+ is not bundled; it is optional and not a default.
 
 ```bash
 .venv-adtof/bin/python -m PyInstaller packaging/passaggio-adtof.spec --noconfirm --clean --distpath dist --workpath packaging/build
 ```
 
 Prebuilt macOS (Apple Silicon) builds are attached to [GitHub Releases](https://github.com/ytb1124/passaggio/releases). They are not code-signed. On first launch, right-click the app and choose **Open**.
+
+The studio version uses the app's own editor samples by default. The optional studio sample pack (about 1 GB, attached to the release) sounds better; the app can download and install it, or you can unzip it into `~/Library/Application Support/Passaggio/studio-samples`. Its credits and licenses are inside the zip.
 
 ## Evaluation
 
@@ -139,7 +147,7 @@ Every candidate, its confidence interval, the comparison with published results,
 
 ## Design decisions
 
-Piano mode uses Transkun because, in my tests, it kept piano sustain and timing better than the general-purpose path. General mode remains based on Basic Pitch, while bass and drum paths add instrument-specific processing. These paths are intentionally separate so that a change to one instrument does not silently change the others. Piano output is locked by a regression check: a fixed 30-second fixture must produce a MIDI file with an unchanged SHA-256.
+Piano mode uses Transkun because, in my tests, it kept piano sustain and timing better than the general-purpose path. General mode uses dettato since version 0.4.0: on real recordings (TRIOS, 5 songs) it scored +0.22 F1 over Basic Pitch, and it separates instruments into their own tracks. Bass and drum paths add instrument-specific processing. These paths are intentionally separate so that a change to one instrument does not silently change the others. Piano output is locked by a regression check: a fixed 30-second fixture must produce a MIDI file with an unchanged SHA-256.
 
 Model output always has mistakes, so the generated MIDI opens straight in the piano roll. The idea is that you check and correct the notes yourself before exporting, and treat the transcription as a first draft.
 

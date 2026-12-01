@@ -250,7 +250,7 @@ const GM_DRUM_LABELS: Record<number, string> = {
   57: "Crash 2",
   59: "Ride 2",
 };
-// "other" (guitar, keys, ...) goes through Other/General mode (dettato), like the launcher's Other button.
+// "other" (piano, guitar, keys, ...) can go through Piano mode (Transkun) or Other/General mode (dettato).
 const MIDI_CONVERTIBLE_STEMS: StemName[] = ["drums", "bass", "other"];
 const STEM_WAVEFORM_PEAK_COUNT = 3600;
 function createInitialStemMidiConversions(): Record<StemName, StemMidiConversionState> {
@@ -612,6 +612,10 @@ const UI_COPY = {
     stemMixerCopy: "Your separated tracks are loaded into a compact DAW-style mixer.",
     analyzingTempo: "Analyzing tempo...",
     convertStemToMidi: "Convert to MIDI",
+    convertOtherAsPiano: "Convert as piano",
+    convertOtherAsBand: "Convert as band / other",
+    otherStemHint: "Piano, guitar, synths, etc.",
+    otherModeHint: "Piano music? Convert as piano for better timing and sustain.",
     convertingStemToMidi: "Creating MIDI from this track...",
     stemMidiReady: "MIDI is ready.",
     openMidiEditor: "Open MIDI editor",
@@ -728,6 +732,10 @@ const UI_COPY = {
     stemMixerCopy: "분리된 트랙을 DAW 스타일 믹서로 불러왔습니다.",
     analyzingTempo: "템포 분석 중...",
     convertStemToMidi: "MIDI로 변환",
+    convertOtherAsPiano: "피아노로 변환",
+    convertOtherAsBand: "밴드·기타 악기로 변환",
+    otherStemHint: "피아노·기타·신스 등",
+    otherModeHint: "피아노 곡이면 '피아노로 변환'이 타이밍과 서스테인을 더 잘 살려요.",
     convertingStemToMidi: "이 트랙에서 MIDI를 생성하는 중...",
     stemMidiReady: "MIDI 준비가 완료되었습니다.",
     openMidiEditor: "MIDI 편집기 열기",
@@ -1939,7 +1947,11 @@ export default function Home() {
     }, 1000);
   }
 
-  async function convertStemTrackToMidi(stemName: StemName) {
+  async function convertStemTrackToMidi(
+    stemName: StemName,
+    // Other can go through Piano mode (Transkun) or General (dettato); piano is often only in Other.
+    otherMode: "general" | "piano" = "general"
+  ) {
     const stemUrl = stemResult?.stems[stemName];
     if (!stemUrl || !MIDI_CONVERTIBLE_STEMS.includes(stemName)) return;
 
@@ -1957,7 +1969,7 @@ export default function Home() {
       );
 
       if (isDesktopRuntime()) {
-        const mode = stemName === "drums" ? "drums" : stemName === "other" ? "general" : "bass";
+        const mode = stemName === "drums" ? "drums" : stemName === "other" ? otherMode : "bass";
         const result = await runDesktopTranscription(audioFile, mode, (progress, status) => {
           updateStemMidiConversion(stemName, {
             progress,
@@ -1989,7 +2001,7 @@ export default function Home() {
       if (stemName === "drums") {
         formData.append("separate", "false");
       } else {
-        formData.append("mode", stemName === "other" ? "general" : "bass");
+        formData.append("mode", stemName === "other" ? otherMode : "bass");
       }
       // Ask for beat tracking so the MIDI carries the song's tempo map (note times are unchanged).
       formData.append("beatGrid", "true");
@@ -3023,7 +3035,7 @@ export default function Home() {
                     <span className="stem-track-number">{String(index + 1).padStart(2, "0")}</span>
                     <div>
                       <strong>{STEM_LABELS[stemName]}</strong>
-                      <span>{getFileNameFromUrl(stemUrl)}</span>
+                      <span>{stemName === "other" ? copy.otherStemHint : getFileNameFromUrl(stemUrl)}</span>
                     </div>
                     <div className="stem-track-controls">
                       <button
@@ -3043,12 +3055,30 @@ export default function Home() {
                     </div>
                     {canConvertToMidi && (
                       <div className="stem-midi-actions">
-                        <button
-                          onClick={() => { void convertStemTrackToMidi(stemName); }}
-                          disabled={midiConversion.isProcessing}
-                        >
-                          {copy.convertStemToMidi}
-                        </button>
+                        {stemName === "other" ? (
+                          <>
+                            <button
+                              onClick={() => { void convertStemTrackToMidi(stemName, "piano"); }}
+                              disabled={midiConversion.isProcessing}
+                            >
+                              {copy.convertOtherAsPiano}
+                            </button>
+                            <button
+                              onClick={() => { void convertStemTrackToMidi(stemName, "general"); }}
+                              disabled={midiConversion.isProcessing}
+                            >
+                              {copy.convertOtherAsBand}
+                            </button>
+                            {!midiConversion.status && <span>{copy.otherModeHint}</span>}
+                          </>
+                        ) : (
+                          <button
+                            onClick={() => { void convertStemTrackToMidi(stemName); }}
+                            disabled={midiConversion.isProcessing}
+                          >
+                            {copy.convertStemToMidi}
+                          </button>
+                        )}
                         {midiConversion.status && (
                           <span>{midiConversion.status}</span>
                         )}

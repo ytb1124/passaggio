@@ -1274,6 +1274,9 @@ def render_instruments(parts: list[dict], output_dir: Path, progress: ProgressCa
             audio, sr = sf.read(str(wav), dtype="float32", always_2d=True)
             if audio.shape[1] == 1:
                 audio = np.repeat(audio, 2, axis=1)
+            # Some "instruments" are browsers or need a preset or licence first, and render silence.
+            if not audio.size or float(np.max(np.abs(audio))) < 1e-5:
+                raise RuntimeError("The instrument made no sound (it may need a preset, a licence or a sample library).")
             rendered.append((audio[:, :2], sr))
             report.append({"label": label, "instrument": inst.get("name"), "ok": True})
         except JobCancelled:

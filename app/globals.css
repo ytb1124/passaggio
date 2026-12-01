@@ -1705,7 +1705,9 @@ select {
   font-size: 12px;
 }
 
-.midi-record-button.is-recording {
+/* Beats the generic .logic-daw button hover rule, which would leave white text on a light fill. */
+.logic-daw .midi-record-button.is-recording,
+.logic-daw .midi-record-button.is-recording:hover:not(:disabled) {
   border-color: rgba(255, 59, 48, 0.5);
   color: #ffffff;
   background: #ff3b30;

@@ -93,3 +93,4 @@ tzdata==2026.2
 urllib3==2.7.0
 uvicorn==0.50.0
 Werkzeug==3.1.8
+pedalboard==0.9.26

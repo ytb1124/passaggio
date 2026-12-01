@@ -17,6 +17,10 @@ The interface is a Next.js app. The processing runs in a FastAPI service that ca
 - Optional bass pitch bends: slides and bends are written as MIDI pitch bend (±2 semitones) from the pYIN pitch curve, only where the pitch actually moves.
 - Full stem separation through Demucs, with selectable model and device reporting.
 - Preview and edit the generated MIDI in a piano-roll workspace.
+- In the stem mixer, the "other" stem (where piano usually ends up) can be converted as piano or as band instruments, and the original file can be converted as piano without splitting.
+- Every long job (separation, conversion, studio version) can be cancelled; its worker processes stop and its files are removed.
+- Play and record from a MIDI keyboard: velocity and the sustain pedal are used, and a take is recorded from the playhead into the piano roll (one undo removes it). The desktop app reads the keyboard natively (Web MIDI is not available in the macOS WebView); in a browser it uses Web MIDI.
+- Play the edited MIDI through your own instruments: the VST3 and Audio Unit instruments installed on the Mac are listed, you pick one per track, and the parts are rendered offline and mixed to a WAV to listen to and save.
 - Move, resize, select, and audition MIDI notes with built-in sampled instruments that work offline: grand piano (4 velocity layers), electric and upright bass, acoustic drum kit, electric piano, strings and pad. Pitch bends are drawn on the notes and played back.
 - Export generated MIDI files for continued work in a DAW or notation program.
 
@@ -38,6 +42,9 @@ The web API exposes these jobs:
 | --- | --- |
 | `POST /api/transcribe` | Piano, bass, drums, or general MIDI conversion |
 | `POST /api/separate` | Demucs stem separation |
+| `POST /api/jobs/{id}/cancel` | Stop a running job (its worker processes are killed and its files removed) |
+| `POST /api/instruments` | List the VST3 / Audio Unit instruments on this machine |
+| `POST /api/instrument-render` | Render MIDI parts through chosen instruments and mix them to WAV |
 | `POST /api/drums` | Drum-focused conversion with optional separation |
 | `POST /api/studio` | Studio version demo, from a file or from an earlier `/api/separate` job (`separateJobId`, optional `start` and `duration`) |
 | `POST /api/studio-samples/install` | Download and unpack the optional studio sample pack |
@@ -115,6 +122,12 @@ The desktop bridge reports transcription progress through Tauri events and keeps
 .venv-adtof/bin/python -m PyInstaller packaging/passaggio-adtof.spec --noconfirm --clean --distpath dist --workpath packaging/build
 ```
 
+Your own instruments are hosted two ways. Audio Units go through a small native helper, `passaggio-au-render` (Swift, AVAudioEngine offline rendering), because loading an Audio Unit through pedalboard took 45 to 80 seconds per plugin on a Mac with many installed units, while macOS loads the same unit in about 0.02 seconds. VST3 instruments go through pedalboard in the backend environment (`pip install --no-deps pedalboard==0.9.26`). Every plugin runs in its own process with a timeout, so a plugin that crashes or hangs is reported and left out instead of stopping the job. Build the helper before the desktop bundle:
+
+```bash
+./packaging/build_au_render.sh   # dist/passaggio-au-render/passaggio-au-render
+```
+
 Prebuilt macOS (Apple Silicon) builds are attached to [GitHub Releases](https://github.com/ytb1124/passaggio/releases). They are not code-signed. On first launch, right-click the app and choose **Open**.
 
 The studio version uses the app's own editor samples by default. The optional studio sample pack (about 1 GB, attached to the release) sounds better; the app can download and install it, or you can unzip it into `~/Library/Application Support/Passaggio/studio-samples`. Its credits and licenses are inside the zip.
@@ -140,6 +153,7 @@ Version 0.3.0 adds a real-bass test: the same Slakh bass parts re-rendered with 
 | Beats (Slakh, 18 songs) | — (librosa fallback 0.809) | **Beat This! 0.927** | +0.118 [+0.033, +0.220] |
 | Drum velocity (Spearman ρ) | attack loudness 0.330 | **per-class band energy 0.620** | +0.290 [+0.152, +0.429] |
 | Bass pitch bends (bent-note F1) | none | **pYIN 0.813** | CREPE 0.748, RMVPE 0.526 |
+| Piano in an ensemble (TRIOS, 5 songs; micro F1) | original mix → Transkun 0.831 | 4-stem "other" → Transkun 0.838 | +0.007 [−0.010, +0.025], no difference; 6-stem "piano" 0.774, −0.064 [−0.121, −0.006] against "other" |
 
 YourMT3+ was trained on Slakh's training split. Fed the separated bass stem, its lead on Slakh rendering did not carry over to recorded bass; fed the full mix, it led on all three bass sets (+0.17 to +0.27), which points to a separate full-song bass route. The bass hybrid's post-processing, which looked neutral on Slakh, gains +0.11 to +0.14 over raw Basic Pitch on recorded bass.
 
@@ -163,5 +177,7 @@ This is an active research prototype. Transcription quality depends on the sourc
 ## License
 
 No license has been selected for this repository yet. Until one is added, it should be treated as all rights reserved.
+
+**pedalboard (VST3 hosting) is GPL-3.0** and is bundled in the desktop sidecar, so distributed desktop builds that include it are subject to the GPL-3.0 terms. The Audio Unit helper uses only Apple's system frameworks.
 
 Third-party models keep their own terms. **ADTOF is CC BY-NC-SA 4.0 (non-commercial)**, and several checkpoints (Transkun, YourMT3+, HT-Demucs) were trained on datasets with non-commercial terms. The project currently uses them for research. A commercial build would need to switch drums back to `egmd` (`DRUMS_BACKEND=egmd`) and review the remaining models.

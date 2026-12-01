@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Passaggio",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "identifier": "com.passaggio.desktop",
   "build": {
     "frontendDist": "../out",
@@ -37,6 +37,7 @@
     "resources": [
       "../dist/passaggio-backend",
       "../dist/passaggio-adtof",
+      "../dist/passaggio-au-render",
       "../public/samples",
       "resources/ffmpeg"
     ],

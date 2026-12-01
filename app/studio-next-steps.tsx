@@ -15,8 +15,8 @@ import {
   type DesktopStudioResult,
   type StudioPart,
 } from "./lib/desktop-backend";
+import { isJobCancelled, runWebJob as runCancellableWebJob } from "./lib/jobs";
 
-const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000").replace(/\/$/, "");
 const PREVIEW_SECONDS = 30;
 
 export type StudioSource =
@@ -78,6 +78,7 @@ const COPY = {
     full: "Whole song",
     about: (minutes: string) => `about ${minutes}`,
     keepUsing: "You can keep using the mixer while this runs.",
+    cancel: "Cancel",
     original: "Original sound",
     studio: "Studio version",
     abHint: "Switches at the same spot",
@@ -116,6 +117,7 @@ const COPY = {
     full: "전곡 만들기",
     about: (minutes: string) => `약 ${minutes}`,
     keepUsing: "만드는 동안에도 믹서를 계속 쓸 수 있어요.",
+    cancel: "취소",
     original: "원본 소리",
     studio: "스튜디오 버전",
     abHint: "같은 위치에서 바로 바꿔 들어요",
@@ -175,21 +177,13 @@ function minutesLabel(seconds: number, language: "en" | "ko") {
 const studioEstimate = (seconds: number) => 25 + 1.2 * seconds;
 const bandEstimate = (seconds: number) => 10 + seconds;
 
-async function runWebJob<T>(
+function runWebJob<T>(
   path: string,
   body: FormData | null,
-  onProgress: (progress: number, status: string) => void
+  onProgress: (progress: number, status: string) => void,
+  signal?: AbortSignal
 ): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, { method: "POST", body: body ?? undefined });
-  const started = await response.json();
-  if (!response.ok || started.error || !started.jobId) throw new Error(started.error || `Request failed (${response.status}).`);
-  for (;;) {
-    await new Promise((resolve) => window.setTimeout(resolve, 1200));
-    const job = await (await fetch(`${API_BASE_URL}/api/jobs/${started.jobId}`)).json();
-    onProgress(job.progress ?? 0, job.status ?? "");
-    if (job.error) throw new Error(String(job.error));
-    if (job.result) return job.result as T;
-  }
+  return runCancellableWebJob<T>(path, body, onProgress, signal, 1200);
 }
 
 function fromDesktop(result: DesktopStudioResult): StudioView {
@@ -281,6 +275,10 @@ export function StudioNextSteps({
   const [sounds, setSounds] = useState<Record<string, string>>({});
   const [rerender, setRerender] = useState<{ busy: boolean; error: string }>({ busy: false, error: "" });
   const mediaRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
+  // Running jobs the user can cancel.
+  const bandAbort = useRef<AbortController | null>(null);
+  const studioAbort = useRef<AbortController | null>(null);
+  const rerenderAbort = useRef<AbortController | null>(null);
   const resumeRef = useRef<{ time: number; play: boolean } | null>(null);
 
   useEffect(() => {
@@ -292,12 +290,13 @@ export function StudioNextSteps({
   async function makeBandMidi() {
     if (!sourceFile || band.busy) return;
     setBand({ busy: true, progress: 0, error: "" });
+    const controller = (bandAbort.current = new AbortController());
     try {
       const onProgress = (progress: number) => setBand((state) => ({ ...state, progress }));
       let url: string;
       let name: string;
       if (source?.kind === "desktop") {
-        const done = await runDesktopTranscription(sourceFile, "general", onProgress);
+        const done = await runDesktopTranscription(sourceFile, "general", onProgress, controller.signal);
         url = desktopAssetUrl(done.midiPath);
         name = done.midiFileName;
       } else {
@@ -305,20 +304,29 @@ export function StudioNextSteps({
         form.append("file", sourceFile);
         form.append("mode", "general");
         form.append("beatGrid", "true");
-        const done = await runWebJob<{ midiUrl: string; midiFileName: string }>("/api/transcribe", form, onProgress);
+        const done = await runWebJob<{ midiUrl: string; midiFileName: string }>(
+          "/api/transcribe",
+          form,
+          onProgress,
+          controller.signal
+        );
         url = done.midiUrl;
         name = done.midiFileName;
       }
       setBand({ busy: false, progress: 100, error: "" });
       await onOpenMidi(url, name);
     } catch (reason) {
-      setBand({ busy: false, progress: 0, error: reason instanceof Error ? reason.message : String(reason) });
+      if (isJobCancelled(reason)) setBand({ busy: false, progress: 0, error: "" });
+      else setBand({ busy: false, progress: 0, error: reason instanceof Error ? reason.message : String(reason) });
+    } finally {
+      if (bandAbort.current === controller) bandAbort.current = null;
     }
   }
 
   async function makeStudio(preview: boolean) {
     if (!source || studio.busy) return;
     setStudio({ busy: true, progress: 0, status: "", error: "" });
+    const controller = (studioAbort.current = new AbortController());
     const onProgress = (progress: number, status: string) => setStudio((state) => ({ ...state, progress, status }));
     const start = preview ? previewStart : 0;
     const duration = preview ? PREVIEW_SECONDS : undefined;
@@ -326,14 +334,18 @@ export function StudioNextSteps({
       let view: StudioView;
       if (source.kind === "desktop") {
         view = fromDesktop(
-          await runDesktopStudioFromStems({ sourcePath: source.sourcePath, stemsDir: source.stemsDir, start, duration }, onProgress)
+          await runDesktopStudioFromStems(
+            { sourcePath: source.sourcePath, stemsDir: source.stemsDir, start, duration },
+            onProgress,
+            controller.signal
+          )
         );
       } else {
         const form = new FormData();
         form.append("separateJobId", source.separateJobId);
         form.append("start", String(start));
         if (duration) form.append("duration", String(duration));
-        view = fromWeb(await runWebJob<WebStudioResult>("/api/studio", form, onProgress));
+        view = fromWeb(await runWebJob<WebStudioResult>("/api/studio", form, onProgress, controller.signal));
       }
       resumeRef.current = null;
       setListening("studio");
@@ -341,23 +353,33 @@ export function StudioNextSteps({
       setResult(view);
       setStudio({ busy: false, progress: 100, status: "", error: "" });
     } catch (reason) {
-      setStudio({ busy: false, progress: 0, status: "", error: reason instanceof Error ? reason.message : String(reason) });
+      setStudio({
+        busy: false,
+        progress: 0,
+        status: "",
+        error: isJobCancelled(reason) ? "" : reason instanceof Error ? reason.message : String(reason),
+      });
+    } finally {
+      if (studioAbort.current === controller) studioAbort.current = null;
     }
   }
 
   async function playAgainWithSounds() {
     if (!result || rerender.busy) return;
     setRerender({ busy: true, error: "" });
+    const controller = (rerenderAbort.current = new AbortController());
     const media = mediaRef.current;
     const resume = media ? { time: media.currentTime, play: !media.paused } : null;
     try {
       let view: StudioView;
       if (result.job.kind === "desktop") {
-        view = fromDesktop(await runDesktopStudioRerender(result.job.dir, sounds));
+        view = fromDesktop(await runDesktopStudioRerender(result.job.dir, sounds, undefined, controller.signal));
       } else {
         const form = new FormData();
         form.append("sounds", JSON.stringify(sounds));
-        view = fromWeb(await runWebJob<WebStudioResult>(`/api/studio/${result.job.id}/rerender`, form, () => {}));
+        view = fromWeb(
+          await runWebJob<WebStudioResult>(`/api/studio/${result.job.id}/rerender`, form, () => {}, controller.signal)
+        );
       }
       // Same file names after a re-render: a query string makes the player load the new sound.
       if (result.job.kind === "desktop") {
@@ -369,7 +391,9 @@ export function StudioNextSteps({
       setResult(view);
       setRerender({ busy: false, error: "" });
     } catch (reason) {
-      setRerender({ busy: false, error: reason instanceof Error ? reason.message : String(reason) });
+      setRerender({ busy: false, error: isJobCancelled(reason) ? "" : reason instanceof Error ? reason.message : String(reason) });
+    } finally {
+      if (rerenderAbort.current === controller) rerenderAbort.current = null;
     }
   }
 
@@ -415,9 +439,14 @@ export function StudioNextSteps({
             {copy.bandButton}
           </button>
           {band.busy && (
-            <div className="processing-track" aria-label={`${band.progress}%`}>
-              <div style={{ width: `${band.progress}%` }} />
-            </div>
+            <>
+              <div className="processing-track" aria-label={`${band.progress}%`}>
+                <div style={{ width: `${band.progress}%` }} />
+              </div>
+              <button type="button" className="job-cancel-button" onClick={() => bandAbort.current?.abort()}>
+                {copy.cancel}
+              </button>
+            </>
           )}
           {band.error && <p className="next-step-error">{copy.failed} {band.error}</p>}
         </div>
@@ -444,6 +473,9 @@ export function StudioNextSteps({
                 <div style={{ width: `${studio.progress}%` }} />
               </div>
               <small>{copy.keepUsing}</small>
+              <button type="button" className="job-cancel-button" onClick={() => studioAbort.current?.abort()}>
+                {copy.cancel}
+              </button>
             </div>
           )}
           {studio.error && <p className="next-step-error">{copy.failed} {studio.error}</p>}
@@ -512,6 +544,11 @@ export function StudioNextSteps({
               <button onClick={() => void playAgainWithSounds()} disabled={rerender.busy}>
                 {rerender.busy ? copy.rerendering : copy.rerender}
               </button>
+              {rerender.busy && (
+                <button type="button" className="job-cancel-button" onClick={() => rerenderAbort.current?.abort()}>
+                  {copy.cancel}
+                </button>
+              )}
               {rerender.error && <p className="next-step-error">{copy.failed} {rerender.error}</p>}
             </div>
           )}

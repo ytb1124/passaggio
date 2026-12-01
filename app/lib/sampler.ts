@@ -177,7 +177,51 @@ export class MultiSampleInstrument {
     if (entry.drum && midi === OPEN_HIHAT) this.openHihat = { source, env };
   }
 
+  private held = new Map<number, { source: Tone.ToneBufferSource; env: Tone.Gain; level: number }>();
+  private nextVoice = 1;
+
+  /** Live play (MIDI keyboard): starts a voice that sounds until noteOff. Returns its id. */
+  noteOn(midi: number, velocity = 0.8): number {
+    const entry = this.entry;
+    if (!entry) return 0;
+    const choice = this.pick(midi, velocity);
+    if (!choice) return 0;
+    const when = Tone.now();
+    const attack = entry.attack ?? 0.003;
+    const level = 0.3 + 0.7 * Math.min(Math.max(velocity, 0), 1);
+    const env = new Tone.Gain(0).connect(this.output);
+    const source = new Tone.ToneBufferSource(choice.buffer).connect(env);
+    source.playbackRate.value = entry.drum ? 1 : Math.pow(2, (midi - choice.sourceMidi) / 12);
+    env.gain.setValueAtTime(0, when);
+    env.gain.linearRampToValueAtTime(level, when + attack);
+    source.start(when, choice.start);
+    const id = this.nextVoice++;
+    source.onended = () => {
+      source.dispose();
+      env.dispose();
+      this.held.delete(id);
+    };
+    this.held.set(id, { source, env, level });
+    // Drum hits are one-shots: let them ring out on their own.
+    if (entry.drum) this.noteOff(id, 0.6);
+    return id;
+  }
+
+  /** Releases a live voice from noteOn (after `holdSeconds`, for drum one-shots). */
+  noteOff(id: number, holdSeconds = 0) {
+    const voice = this.held.get(id);
+    if (!voice) return;
+    const release = this.entry?.release ?? 0.3;
+    const at = Tone.now() + holdSeconds;
+    voice.env.gain.cancelScheduledValues(at);
+    voice.env.gain.setValueAtTime(voice.level, at);
+    voice.env.gain.setTargetAtTime(0, at, release / 4);
+    voice.source.stop(at + release * 1.5);
+  }
+
   dispose() {
+    this.held.forEach((voice) => voice.source.stop());
+    this.held.clear();
     this.output.dispose();
     this.chain.forEach((node) => node.dispose());
     this.layers = [];

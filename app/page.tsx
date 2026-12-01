@@ -16,6 +16,9 @@ import {
   type SampleInstrumentKey,
 } from "./lib/sampler";
 import { StudioNextSteps, type StudioSource } from "./studio-next-steps";
+import { InstrumentRenderPanel, type RenderPartSource } from "./instrument-render-panel";
+import { isJobCancelled, runWebJob } from "./lib/jobs";
+import { midiInputBackend, parseMidiBytes, type MidiInputDevice, type MidiKeyMessage } from "./lib/midi-input";
 
 type ModeType = "piano" | "bass" | "drums" | "general";
 type Language = "en" | "ko";
@@ -77,6 +80,9 @@ type PlaybackInstrument = {
     bend?: BendPoint[]
   ) => void;
   dispose: () => void;
+  // Live play from a MIDI keyboard (MultiSampleInstrument).
+  noteOn?: (midi: number, velocity: number) => number;
+  noteOff?: (voice: number) => void;
   _extraDisposables?: Tone.ToneAudioNode[];
 };
 
@@ -149,6 +155,9 @@ type MeterPreset = TimeSignature & {
 
 type StemTrackState = Record<StemName, boolean>;
 
+// "source" is the original file before separation, converted in Piano mode from the mixer.
+type ConversionKey = StemName | "source";
+
 type StemMidiConversionState = {
   isProcessing: boolean;
   progress: number;
@@ -164,9 +173,6 @@ type StemWaveformPeak = {
 type StemWaveformPeaks = Partial<Record<StemName, StemWaveformPeak[]>>;
 
 const BASE_PIXELS_PER_BEAT = 48;
-const API_BASE_URL = (
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000"
-).replace(/\/$/, "");
 const PIANO_KEY_WIDTH = 124;
 const BASE_NOTE_ROW_HEIGHT = 18;
 const RULER_HEIGHT = 28;
@@ -253,8 +259,9 @@ const GM_DRUM_LABELS: Record<number, string> = {
 // "other" (piano, guitar, keys, ...) can go through Piano mode (Transkun) or Other/General mode (dettato).
 const MIDI_CONVERTIBLE_STEMS: StemName[] = ["drums", "bass", "other"];
 const STEM_WAVEFORM_PEAK_COUNT = 3600;
-function createInitialStemMidiConversions(): Record<StemName, StemMidiConversionState> {
+function createInitialStemMidiConversions(): Record<ConversionKey, StemMidiConversionState> {
   return {
+    source: { isProcessing: false, progress: 0, status: "", result: null },
     vocals: { isProcessing: false, progress: 0, status: "", result: null },
     drums: { isProcessing: false, progress: 0, status: "", result: null },
     bass: { isProcessing: false, progress: 0, status: "", result: null },
@@ -616,6 +623,11 @@ const UI_COPY = {
     convertOtherAsBand: "Convert as band / other",
     otherStemHint: "Piano, guitar, synths, etc.",
     otherModeHint: "Piano music? Convert as piano for better timing and sustain.",
+    cancelJob: "Cancel",
+    sourceTrackTitle: "Original",
+    sourceTrackHint: "The whole song, before splitting",
+    convertSourceAsPiano: "Convert original as piano",
+    sourcePianoHint: "For solo piano, or when the Other result sounds off.",
     convertingStemToMidi: "Creating MIDI from this track...",
     stemMidiReady: "MIDI is ready.",
     openMidiEditor: "Open MIDI editor",
@@ -695,6 +707,18 @@ const UI_COPY = {
     undo: "Undo",
     redo: "Redo",
     exportMidi: "Export MIDI",
+    midiKeyboard: "MIDI keyboard",
+    allNotes: "All notes",
+    midiChooseDevice: "Choose a keyboard",
+    midiNoDevice: "No MIDI keyboard found. Connect one by USB.",
+    midiConnect: "Connect",
+    midiDisconnect: "Disconnect",
+    midiConnected: "Connected. Play to hear it.",
+    midiLost: "Keyboard disconnected. Reconnects when it is back.",
+    midiUnsupported: "This browser cannot read MIDI. Use the desktop app or Chrome.",
+    record: "Record",
+    stopRecording: "Stop recording",
+    recordingHint: "Recording from the playhead. Undo removes the whole take.",
     pianoRoll: "Piano roll editor",
     help: "Drag empty piano-roll space to marquee-select notes · Click empty space to play from that time · Drag a note to move it · Drag its right edge to resize · Snap / Quantize sets edit resolution · Delete removes selected notes · Cmd/Ctrl+A selects all · Cmd/Ctrl+Z undoes · Arrow keys nudge or transpose · Cmd/Ctrl+C copies · Cmd/Ctrl+V pastes at the playhead",
   },
@@ -736,6 +760,11 @@ const UI_COPY = {
     convertOtherAsBand: "밴드·기타 악기로 변환",
     otherStemHint: "피아노·기타·신스 등",
     otherModeHint: "피아노 곡이면 '피아노로 변환'이 타이밍과 서스테인을 더 잘 살려요.",
+    cancelJob: "취소",
+    sourceTrackTitle: "원본",
+    sourceTrackHint: "분리하기 전 곡 전체",
+    convertSourceAsPiano: "원본을 피아노로 변환",
+    sourcePianoHint: "피아노 독주곡이거나 Other 결과가 이상할 때 써 보세요.",
     convertingStemToMidi: "이 트랙에서 MIDI를 생성하는 중...",
     stemMidiReady: "MIDI 준비가 완료되었습니다.",
     openMidiEditor: "MIDI 편집기 열기",
@@ -815,6 +844,18 @@ const UI_COPY = {
     undo: "실행 취소",
     redo: "다시 실행",
     exportMidi: "MIDI 내보내기",
+    midiKeyboard: "마스터키보드",
+    allNotes: "모든 노트",
+    midiChooseDevice: "키보드 선택",
+    midiNoDevice: "MIDI 키보드가 없어요. USB로 연결해 주세요.",
+    midiConnect: "연결",
+    midiDisconnect: "연결 해제",
+    midiConnected: "연결됨. 건반을 누르면 소리가 나요.",
+    midiLost: "키보드 연결이 끊겼어요. 다시 꽂으면 자동으로 연결돼요.",
+    midiUnsupported: "이 브라우저는 MIDI를 읽을 수 없어요. 데스크톱 앱이나 Chrome을 쓰세요.",
+    record: "녹음",
+    stopRecording: "녹음 정지",
+    recordingHint: "재생 위치부터 녹음 중이에요. 실행 취소하면 이번 녹음이 한 번에 지워져요.",
     pianoRoll: "피아노롤 편집기",
     help: "빈 피아노롤 영역을 드래그해 여러 노트를 선택하세요 · 빈 영역을 클릭하면 해당 위치부터 재생합니다 · 노트를 드래그해 이동하고 오른쪽 끝을 드래그해 길이를 조절하세요 · 스냅 / 퀀타이즈로 편집 단위를 설정합니다 · Delete: 삭제 · Cmd/Ctrl+A: 모두 선택 · Cmd/Ctrl+Z: 실행 취소 · 화살표 키: 이동 또는 음정 변경 · Cmd/Ctrl+C: 복사 · Cmd/Ctrl+V: 재생 헤드 위치에 붙여넣기",
   },
@@ -889,7 +930,7 @@ export default function Home() {
   const [stemWaveforms, setStemWaveforms] = useState<StemWaveformPeaks>({});
   const [stemTempoBpm, setStemTempoBpm] = useState<number | null>(null);
   const [stemMidiConversions, setStemMidiConversions] = useState<
-    Record<StemName, StemMidiConversionState>
+    Record<ConversionKey, StemMidiConversionState>
   >(() => createInitialStemMidiConversions());
 
   const [instrumentType, setInstrumentType] =
@@ -914,6 +955,27 @@ export default function Home() {
   // Per-sample-set instruments for multi-track playback (auto sound or drum tracks).
   const trackInstrumentsRef = useRef<Map<SampleInstrumentKey, PlaybackInstrument>>(new Map());
   const progressTimerRef = useRef<number | null>(null);
+  // MIDI keyboard: device list/connection, live voices, sustain pedal and the take being recorded.
+  const [midiDevices, setMidiDevices] = useState<MidiInputDevice[]>([]);
+  const [midiDeviceId, setMidiDeviceId] = useState("");
+  const [midiState, setMidiState] = useState<"idle" | "connected" | "lost" | "unsupported" | "error">("idle");
+  const [midiError, setMidiError] = useState("");
+  const [isRecording, setIsRecording] = useState(false);
+  const midiWantedRef = useRef<string | null>(null);
+  const liveVoicesRef = useRef<Map<number, number>>(new Map());
+  const sustainDownRef = useRef(false);
+  const sustainedVoicesRef = useRef<Map<number, number>>(new Map());
+  const recordingRef = useRef<{
+    base: NoteEvent[];
+    recorded: NoteEvent[];
+    pending: Map<number, { start: number; velocity: number }>;
+    sustained: Map<number, { start: number; velocity: number }>;
+  } | null>(null);
+  const midiHandlerRef = useRef<(message: MidiKeyMessage) => void>(() => undefined);
+  const midiStateRef = useRef(midiState);
+  useEffect(() => {
+    midiStateRef.current = midiState;
+  }, [midiState]);
   const noteDragRef = useRef<NoteDragState | null>(null);
   const marqueeSelectionRef = useRef<MarqueeSelectionState | null>(null);
   const noteClipboardRef = useRef<NoteEvent[]>([]);
@@ -927,6 +989,9 @@ export default function Home() {
   const stemMixStartedAtRef = useRef(0);
   const stemMixStartOffsetRef = useRef(0);
   const stemJobStartedAtRef = useRef<number | null>(null);
+  const stemAbortRef = useRef<AbortController | null>(null);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
+  const stemConversionAbortRef = useRef<Partial<Record<ConversionKey, AbortController>>>({});
   const stemAudioDurationRef = useRef<number | null>(null);
   const stemArrangeScrollContainersRef = useRef<Set<HTMLElement>>(new Set());
   const isSyncingStemArrangeScrollRef = useRef(false);
@@ -1848,22 +1913,22 @@ export default function Home() {
   }
 
   function updateStemMidiConversion(
-    stemName: StemName,
+    key: ConversionKey,
     patch: Partial<StemMidiConversionState>
   ) {
     setStemMidiConversions((current) => ({
       ...current,
-      [stemName]: {
-        ...current[stemName],
+      [key]: {
+        ...current[key],
         ...patch,
       },
     }));
   }
 
-  function getMidiConversionStatus(stemName: StemName, rawStatus: string) {
+  function getMidiConversionStatus(key: ConversionKey, rawStatus: string) {
     if (rawStatus.toLowerCase().includes("done")) return copy.stemMidiReady;
-    if (stemName === "drums") return copy.convertingStemToMidi;
-    if (stemName === "bass") return copy.convertingStemToMidi;
+    if (key === "drums") return copy.convertingStemToMidi;
+    if (key === "bass") return copy.convertingStemToMidi;
 
     return rawStatus || copy.convertingStemToMidi;
   }
@@ -1901,136 +1966,94 @@ export default function Home() {
     });
   }
 
-  async function pollStemMidiJob(stemName: StemName, jobId: string) {
-    const pollInterval = window.setInterval(async () => {
-      try {
-        const response = await fetch(`${API_BASE_URL}/api/jobs/${jobId}`);
-        if (!response.ok) {
-          throw new Error("Stem MIDI job polling failed.");
-        }
-
-        const job = await response.json();
-
-        updateStemMidiConversion(stemName, {
-          progress: job.progress ?? 0,
-          status: getMidiConversionStatus(stemName, job.status ?? ""),
-        });
-
-        if (job.error) {
-          window.clearInterval(pollInterval);
-          updateStemMidiConversion(stemName, {
-            isProcessing: false,
-            status: getTrackProcessingError(
-              stemName === "drums" ? "drums" : "bass",
-              String(job.error)
-            ),
-          });
-          return;
-        }
-
-        if (job.result) {
-          window.clearInterval(pollInterval);
-          updateStemMidiConversion(stemName, {
-            isProcessing: false,
-            progress: 100,
-            status: copy.stemMidiReady,
-            result: job.result as JobResult,
-          });
-        }
-      } catch {
-        window.clearInterval(pollInterval);
-        updateStemMidiConversion(stemName, {
-          isProcessing: false,
-          status: copy.stemConnectionError,
-        });
-      }
-    }, 1000);
+  function cancelStemConversion(key: ConversionKey) {
+    stemConversionAbortRef.current[key]?.abort();
   }
 
   async function convertStemTrackToMidi(
-    stemName: StemName,
+    key: ConversionKey,
     // Other can go through Piano mode (Transkun) or General (dettato); piano is often only in Other.
+    // The original file ("source") always goes through Piano mode.
     otherMode: "general" | "piano" = "general"
   ) {
-    const stemUrl = stemResult?.stems[stemName];
-    if (!stemUrl || !MIDI_CONVERTIBLE_STEMS.includes(stemName)) return;
+    const stemUrl = key === "source" ? null : stemResult?.stems[key];
+    if (key === "source" ? !stemSourceFile : !stemUrl || !MIDI_CONVERTIBLE_STEMS.includes(key)) return;
 
-    updateStemMidiConversion(stemName, {
+    const mode: ModeType =
+      key === "source" ? "piano" : key === "drums" ? "drums" : key === "other" ? otherMode : "bass";
+    stemConversionAbortRef.current[key]?.abort();
+    const controller = new AbortController();
+    stemConversionAbortRef.current[key] = controller;
+
+    updateStemMidiConversion(key, {
       isProcessing: true,
       progress: 0,
       status: copy.convertingStemToMidi,
       result: null,
     });
+    const onProgress = (progress: number, status: string) =>
+      updateStemMidiConversion(key, { progress, status: getMidiConversionStatus(key, status) });
 
     try {
-      const audioFile = await createAudioFileFromUrl(
-        stemUrl,
-        getFileNameFromUrl(stemUrl)
-      );
+      const audioFile =
+        key === "source" ? stemSourceFile! : await createAudioFileFromUrl(stemUrl!, getFileNameFromUrl(stemUrl!));
 
+      let result: JobResult;
       if (isDesktopRuntime()) {
-        const mode = stemName === "drums" ? "drums" : stemName === "other" ? otherMode : "bass";
-        const result = await runDesktopTranscription(audioFile, mode, (progress, status) => {
-          updateStemMidiConversion(stemName, {
-            progress,
-            status: getMidiConversionStatus(stemName, status),
-          });
-        });
+        const done = await runDesktopTranscription(
+          audioFile,
+          mode as "piano" | "bass" | "drums" | "general",
+          onProgress,
+          controller.signal
+        );
+        result = { midiUrl: desktopAssetUrl(done.midiPath), midiFileName: done.midiFileName, mode };
+      } else {
+        const formData = new FormData();
+        formData.append("file", audioFile);
+        if (mode === "drums") {
+          formData.append("separate", "false");
+        } else {
+          formData.append("mode", mode);
+        }
+        // Ask for beat tracking so the MIDI carries the song's tempo map (note times are unchanged).
+        formData.append("beatGrid", "true");
+        updateStemMidiConversion(key, { status: copy.queued });
+        result = await runWebJob<JobResult>(
+          mode === "drums" ? "/api/drums" : "/api/transcribe",
+          formData,
+          onProgress,
+          controller.signal
+        );
+      }
 
-        updateStemMidiConversion(stemName, {
-          isProcessing: false,
-          progress: 100,
-          status: copy.stemMidiReady,
-          result: {
-            midiUrl: desktopAssetUrl(result.midiPath),
-            midiFileName: result.midiFileName,
-            mode,
-          },
-        });
+      updateStemMidiConversion(key, {
+        isProcessing: false,
+        progress: 100,
+        status: copy.stemMidiReady,
+        result,
+      });
+    } catch (error) {
+      if (isJobCancelled(error)) {
+        updateStemMidiConversion(key, { isProcessing: false, progress: 0, status: "", result: null });
         return;
       }
-
-      const formData = new FormData();
-      formData.append("file", audioFile);
-
-      const endpoint =
-        stemName === "drums"
-          ? `${API_BASE_URL}/api/drums`
-          : `${API_BASE_URL}/api/transcribe`;
-
-      if (stemName === "drums") {
-        formData.append("separate", "false");
-      } else {
-        formData.append("mode", stemName === "other" ? otherMode : "bass");
-      }
-      // Ask for beat tracking so the MIDI carries the song's tempo map (note times are unchanged).
-      formData.append("beatGrid", "true");
-
-      const response = await fetch(endpoint, {
-        method: "POST",
-        body: formData,
-      });
-
-      if (!response.ok) {
-        throw new Error("Stem MIDI conversion upload failed.");
-      }
-
-      const result = await response.json();
-
-      updateStemMidiConversion(stemName, {
-        status: copy.queued,
-      });
-      pollStemMidiJob(stemName, result.jobId);
-    } catch {
-      updateStemMidiConversion(stemName, {
+      console.error(error);
+      updateStemMidiConversion(key, {
         isProcessing: false,
-        status: copy.stemConnectionError,
+        status:
+          error instanceof Error && error.message && !isDesktopRuntime()
+            ? getTrackProcessingError(mode, error.message)
+            : error instanceof Error && error.message
+              ? error.message
+              : copy.stemConnectionError,
       });
+    } finally {
+      if (stemConversionAbortRef.current[key] === controller) delete stemConversionAbortRef.current[key];
     }
   }
 
-  async function openStemMidiEditor(stemName: StemName) {
-    const result = stemMidiConversions[stemName]?.result;
+  async function openStemMidiEditor(key: ConversionKey) {
+    const result = stemMidiConversions[key]?.result;
     if (!result) return;
 
     stopStemMix();
@@ -2040,93 +2063,18 @@ export default function Home() {
     await loadMidiFromUrl(result.midiUrl, result.midiFileName);
   }
 
-  async function pollJob(jobId: string, uploadMode: ModeType) {
-    const pollInterval = window.setInterval(async () => {
-      const response = await fetch(`${API_BASE_URL}/api/jobs/${jobId}`);
-      const job = await response.json();
-
-      setProcessingProgress(job.progress ?? 0);
-      setProcessingStatus(getTrackProcessingStatus(uploadMode, job.status ?? ""));
-
-      if (job.error) {
-        window.clearInterval(pollInterval);
-        setIsProcessing(false);
-        setProcessingStatus(getTrackProcessingError(uploadMode, String(job.error)));
-        return;
-      }
-
-      if (job.result) {
-        window.clearInterval(pollInterval);
-        const result = job.result as JobResult;
-
-        try {
-          setProcessingStatus(copy.loadingGeneratedMidi);
-          await loadMidiFromUrl(result.midiUrl, result.midiFileName);
-
-          setProcessingProgress(100);
-          setProcessingStatus(copy.complete);
-        } catch (error) {
-          console.error(error);
-          setProcessingStatus(
-            error instanceof Error ? error.message : "Failed to load generated MIDI."
-          );
-        } finally {
-          setIsProcessing(false);
-        }
-      }
-    }, 1000);
-  }
-
-  async function pollStemJob(jobId: string) {
-    const pollInterval = window.setInterval(async () => {
-      try {
-        const response = await fetch(`${API_BASE_URL}/api/jobs/${jobId}`);
-        if (!response.ok) {
-          throw new Error("Stem job polling failed.");
-        }
-
-        const job = await response.json();
-
-        setStemProgress(job.progress ?? 0);
-        setStemStatus(copy.separatingStems);
-
-        if (job.error) {
-          window.clearInterval(pollInterval);
-          setIsSeparatingStems(false);
-          setStemStatus(copy.stemFailed);
-          return;
-        }
-
-        if (job.result) {
-          window.clearInterval(pollInterval);
-          const result = job.result as StemJobResult;
-
-          setStemResult(result);
-          setStemProgress(100);
-          setStemStatus(copy.openStemMixer);
-          setIsSeparatingStems(false);
-          setIsStemMixerOpen(true);
-
-          const startedAt = stemJobStartedAtRef.current;
-          if (startedAt) {
-            saveStemEstimateCalibration(
-              stemAudioDurationRef.current,
-              Math.max(1, Math.round((getCurrentTimeMs() - startedAt) / 1000))
-            );
-          }
-        }
-      } catch {
-        window.clearInterval(pollInterval);
-        setIsSeparatingStems(false);
-        setStemStatus(copy.stemConnectionError);
-      }
-    }, 1000);
+  function cancelStemSeparation() {
+    stemAbortRef.current?.abort();
   }
 
   async function handleStemUpload(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.currentTarget.value = "";
     if (!file) return;
+
+    stemAbortRef.current?.abort();
+    const controller = new AbortController();
+    stemAbortRef.current = controller;
 
     setStemFileName(file.name);
     setStemSourceFile(file);
@@ -2144,6 +2092,7 @@ export default function Home() {
     setStemTempoBpm(null);
     stemAudioBuffersRef.current = {};
     stopStemAudioSources();
+    Object.values(stemConversionAbortRef.current).forEach((other) => other?.abort());
     setStemMidiConversions(createInitialStemMidiConversions());
     setMutedStems({ vocals: false, drums: false, bass: false, other: false });
     setSoloedStems({ vocals: false, drums: false, bass: false, other: false });
@@ -2153,16 +2102,31 @@ export default function Home() {
     stemJobStartedAtRef.current = getCurrentTimeMs();
     stemAudioDurationRef.current = null;
 
-    if (isDesktopRuntime()) {
-      try {
-        const durationSeconds = await readAudioMetadataDuration(file);
-        stemAudioDurationRef.current = durationSeconds;
-        setStemSongDuration(durationSeconds);
-        setStemEstimateSeconds(estimateStemSeparationSeconds(durationSeconds));
-        const result = await runDesktopSeparation(file, (progress, status) => {
-          setStemProgress(progress);
-          setStemStatus(status || copy.separatingStems);
-        });
+    const finishCalibration = () => {
+      const startedAt = stemJobStartedAtRef.current;
+      if (startedAt) {
+        saveStemEstimateCalibration(
+          stemAudioDurationRef.current,
+          Math.max(1, Math.round((getCurrentTimeMs() - startedAt) / 1000))
+        );
+      }
+    };
+
+    try {
+      const durationSeconds = await readAudioMetadataDuration(file);
+      stemAudioDurationRef.current = durationSeconds;
+      setStemSongDuration(durationSeconds);
+      setStemEstimateSeconds(estimateStemSeparationSeconds(durationSeconds));
+
+      if (isDesktopRuntime()) {
+        const result = await runDesktopSeparation(
+          file,
+          (progress, status) => {
+            setStemProgress(progress);
+            setStemStatus(status || copy.separatingStems);
+          },
+          controller.signal
+        );
 
         setStemResult({
           mode: "separate",
@@ -2183,48 +2147,52 @@ export default function Home() {
             stemsDir: firstStem.slice(0, firstStem.lastIndexOf("/")),
           });
         }
-        setStemProgress(100);
-        setStemStatus(copy.openStemMixer);
-        setIsSeparatingStems(false);
-        setIsStemMixerOpen(true);
-      } catch (error) {
-        console.error(error);
-        setIsSeparatingStems(false);
-        setStemStatus(
-          error instanceof Error ? error.message : copy.stemConnectionError
+      } else {
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("model", "htdemucs");
+        const result = await runWebJob<StemJobResult>(
+          "/api/separate",
+          formData,
+          (progress) => {
+            setStemProgress(progress);
+            setStemStatus(copy.separatingStems);
+          },
+          controller.signal
         );
+        // The web job id is in the stem URLs (/outputs/<jobId>/...); the studio version reuses it.
+        const firstUrl = Object.values(result.stems)[0] ?? "";
+        const jobIdMatch = firstUrl.match(/\/outputs\/([^/]+)\//);
+        if (jobIdMatch) setStemSource({ kind: "web", separateJobId: jobIdMatch[1] });
+        setStemResult(result);
       }
-      return;
-    }
-
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("model", "htdemucs");
-
-    try {
-      const audioDurationSeconds = await readAudioMetadataDuration(file);
-      stemAudioDurationRef.current = audioDurationSeconds;
-      setStemSongDuration(audioDurationSeconds);
-      setStemEstimateSeconds(estimateStemSeparationSeconds(audioDurationSeconds));
-
-      const response = await fetch(`${API_BASE_URL}/api/separate`, {
-        method: "POST",
-        body: formData,
-      });
-
-      if (!response.ok) {
-        throw new Error("Backend stem separation upload failed.");
-      }
-
-      const result = await response.json();
-
-      setStemSource({ kind: "web", separateJobId: result.jobId });
-      setStemStatus(copy.queued);
-      pollStemJob(result.jobId);
-    } catch {
+      setStemProgress(100);
+      setStemStatus(copy.openStemMixer);
       setIsSeparatingStems(false);
-      setStemStatus(copy.stemConnectionError);
+      setIsStemMixerOpen(true);
+      finishCalibration();
+    } catch (error) {
+      setIsSeparatingStems(false);
+      if (isJobCancelled(error)) {
+        // Back to the start: nothing chosen, nothing separated.
+        setStemFileName("");
+        setStemSourceFile(null);
+        setStemSongDuration(null);
+        setStemProgress(0);
+        setStemStatus("");
+        return;
+      }
+      console.error(error);
+      setStemStatus(
+        isDesktopRuntime() && error instanceof Error ? error.message : error instanceof Error && error.message.includes("Demucs") ? copy.stemFailed : copy.stemConnectionError
+      );
+    } finally {
+      if (stemAbortRef.current === controller) stemAbortRef.current = null;
     }
+  }
+
+  function cancelAudioTranscription() {
+    transcribeAbortRef.current?.abort();
   }
 
   async function handleAudioUpload(
@@ -2236,6 +2204,9 @@ export default function Home() {
     if (!file) return;
 
     stopMidi();
+    transcribeAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
 
     setAudioFileName(file.name);
     setMidiFileName("");
@@ -2244,64 +2215,63 @@ export default function Home() {
     setProcessingProgress(0);
     setProcessingStatus(copy.uploadingAudio);
 
-    if (isDesktopRuntime()) {
-      try {
-        const result = await runDesktopTranscription(file, uploadMode, (progress, status) => {
-          setProcessingProgress(progress);
-          setProcessingStatus(status || copy.processing);
-        });
-
-        setProcessingStatus(copy.loadingGeneratedMidi);
-        await loadMidiFromUrl(
-          desktopAssetUrl(result.midiPath),
-          result.midiFileName
-        );
-        setProcessingProgress(100);
-        setProcessingStatus(copy.complete);
-      } catch (error) {
-        console.error(error);
-        setProcessingStatus(
-          error instanceof Error ? error.message : copy.backendError
-        );
-      } finally {
-        setIsProcessing(false);
-      }
-      return;
-    }
-
-    const formData = new FormData();
-    formData.append("file", file);
-
     try {
-      const endpoint =
-        uploadMode === "drums"
-          ? `${API_BASE_URL}/api/drums`
-          : `${API_BASE_URL}/api/transcribe`;
-
-      if (uploadMode === "drums") {
-        formData.append("separate", "false");
+      let result: JobResult;
+      if (isDesktopRuntime()) {
+        const done = await runDesktopTranscription(
+          file,
+          uploadMode,
+          (progress, status) => {
+            setProcessingProgress(progress);
+            setProcessingStatus(status || copy.processing);
+          },
+          controller.signal
+        );
+        result = { midiUrl: desktopAssetUrl(done.midiPath), midiFileName: done.midiFileName, mode: uploadMode };
       } else {
-        formData.append("mode", uploadMode);
+        const formData = new FormData();
+        formData.append("file", file);
+        if (uploadMode === "drums") {
+          formData.append("separate", "false");
+        } else {
+          formData.append("mode", uploadMode);
+        }
+        // Ask for beat tracking so the MIDI carries the song's tempo map (note times are unchanged).
+        formData.append("beatGrid", "true");
+        setProcessingStatus(copy.queued);
+        try {
+          result = await runWebJob<JobResult>(
+            uploadMode === "drums" ? "/api/drums" : "/api/transcribe",
+            formData,
+            (progress, status) => {
+              setProcessingProgress(progress);
+              setProcessingStatus(getTrackProcessingStatus(uploadMode, status));
+            },
+            controller.signal
+          );
+        } catch (error) {
+          if (isJobCancelled(error)) throw error;
+          throw new Error(getTrackProcessingError(uploadMode, error instanceof Error ? error.message : ""));
+        }
       }
-      // Ask for beat tracking so the MIDI carries the song's tempo map (note times are unchanged).
-      formData.append("beatGrid", "true");
 
-      const response = await fetch(endpoint, {
-        method: "POST",
-        body: formData,
-      });
-
-      if (!response.ok) {
-        throw new Error("Backend upload failed.");
+      setProcessingStatus(copy.loadingGeneratedMidi);
+      await loadMidiFromUrl(result.midiUrl, result.midiFileName);
+      setProcessingProgress(100);
+      setProcessingStatus(copy.complete);
+    } catch (error) {
+      if (isJobCancelled(error)) {
+        // Back to the start.
+        setAudioFileName("");
+        setProcessingProgress(0);
+        setProcessingStatus("");
+        return;
       }
-
-      const result = await response.json();
-
-      setProcessingStatus(copy.queued);
-      pollJob(result.jobId, uploadMode);
-    } catch {
+      console.error(error);
+      setProcessingStatus(error instanceof Error ? error.message : copy.backendError);
+    } finally {
+      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
       setIsProcessing(false);
-      setProcessingStatus(copy.backendError);
     }
   }
 
@@ -2315,7 +2285,7 @@ export default function Home() {
     await loadMidiArrayBuffer(arrayBuffer, file.name);
   }
 
-  function scheduleNotes() {
+  function scheduleNotes(autoStop = true) {
     Tone.Transport.cancel();
 
     notes.forEach((note) => {
@@ -2340,9 +2310,11 @@ export default function Home() {
       }, note.time);
     });
 
-    Tone.Transport.scheduleOnce(() => {
-      stopMidi();
-    }, totalDuration + 0.5);
+    if (autoStop) {
+      Tone.Transport.scheduleOnce(() => {
+        stopMidi();
+      }, totalDuration + 0.5);
+    }
   }
 
   async function playMidi(startAt?: number) {
@@ -2398,6 +2370,216 @@ export default function Home() {
     setCurrentTime(0);
     clearProgressTimer();
   }
+
+  // ---------------------------------------------------------------- MIDI keyboard
+
+  async function refreshMidiDevices() {
+    const midi = midiInputBackend();
+    if (!midi.supported) {
+      if (midiStateRef.current !== "connected") setMidiState("unsupported");
+      return [];
+    }
+    try {
+      const devices = await midi.list();
+      setMidiDevices(devices);
+      return devices;
+    } catch (error) {
+      // Browsers that refuse Web MIDI (permission denied) cannot use a keyboard here.
+      if (error instanceof Error && error.name === "NotAllowedError") {
+        if (midiStateRef.current !== "connected") setMidiState("unsupported");
+      }
+      else {
+        setMidiState("error");
+        setMidiError(error instanceof Error ? error.message : String(error));
+      }
+      return [];
+    }
+  }
+
+  async function ensureLiveInstrument() {
+    await Tone.start();
+    if (!instrumentRef.current || !isInstrumentReady) await preloadInstrument(instrumentType);
+  }
+
+  async function connectMidiDevice(id: string) {
+    if (!id) return;
+    midiWantedRef.current = id;
+    setMidiError("");
+    try {
+      await ensureLiveInstrument();
+      await midiInputBackend().connect(id, (message) => midiHandlerRef.current(message));
+      setMidiState("connected");
+    } catch (error) {
+      setMidiState("error");
+      setMidiError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function disconnectMidiDevice() {
+    midiWantedRef.current = null;
+    if (recordingRef.current) stopRecording();
+    releaseAllLiveVoices();
+    await midiInputBackend().disconnect();
+    setMidiState("idle");
+  }
+
+  function releaseAllLiveVoices() {
+    const instrument = instrumentRef.current;
+    [...liveVoicesRef.current.values(), ...sustainedVoicesRef.current.values()].forEach((voice) => instrument?.noteOff?.(voice));
+    liveVoicesRef.current.clear();
+    sustainedVoicesRef.current.clear();
+  }
+
+  /** A recorded key was released (or its sustain ended): it becomes a note in the take. */
+  function finishRecordedNote(midi: number, held: { start: number; velocity: number }) {
+    const take = recordingRef.current;
+    if (!take) return;
+    const end = Tone.getTransport().seconds;
+    take.recorded.push({
+      id: makeNoteId(),
+      name: Tone.Frequency(midi, "midi").toNote(),
+      midi,
+      time: held.start,
+      duration: Math.max(MIN_NOTE_DURATION, end - held.start),
+      velocity: held.velocity,
+    });
+    setNotes([...take.base, ...take.recorded].sort((a, b) => a.time - b.time));
+  }
+
+  function handleMidiMessage(message: MidiKeyMessage) {
+    const instrument = instrumentRef.current;
+    const take = recordingRef.current;
+    if (message.type === "noteon") {
+      const velocity = message.velocity / 127;
+      const previous = liveVoicesRef.current.get(message.note) ?? sustainedVoicesRef.current.get(message.note);
+      if (previous !== undefined) instrument?.noteOff?.(previous);
+      sustainedVoicesRef.current.delete(message.note);
+      const voice = instrument?.noteOn?.(message.note, velocity);
+      if (voice) liveVoicesRef.current.set(message.note, voice);
+      if (take) {
+        const ringing = take.sustained.get(message.note);
+        if (ringing) {
+          take.sustained.delete(message.note);
+          finishRecordedNote(message.note, ringing);
+        }
+        take.pending.set(message.note, { start: Tone.getTransport().seconds, velocity });
+      }
+      return;
+    }
+    if (message.type === "noteoff") {
+      const voice = liveVoicesRef.current.get(message.note);
+      liveVoicesRef.current.delete(message.note);
+      const held = take?.pending.get(message.note);
+      take?.pending.delete(message.note);
+      if (sustainDownRef.current) {
+        if (voice !== undefined) sustainedVoicesRef.current.set(message.note, voice);
+        if (held) take?.sustained.set(message.note, held);
+      } else {
+        if (voice !== undefined) instrument?.noteOff?.(voice);
+        if (held) finishRecordedNote(message.note, held);
+      }
+      return;
+    }
+    // Sustain pedal (CC64): released keys keep sounding, and their notes last, until it lifts.
+    sustainDownRef.current = message.down;
+    if (!message.down) {
+      sustainedVoicesRef.current.forEach((voice) => instrument?.noteOff?.(voice));
+      sustainedVoicesRef.current.clear();
+      if (take) {
+        take.sustained.forEach((held, midi) => finishRecordedNote(midi, held));
+        take.sustained.clear();
+      }
+    }
+  }
+
+  // The MIDI callback is registered once per connection; it always calls the latest handler.
+  useEffect(() => {
+    midiHandlerRef.current = handleMidiMessage;
+  });
+
+  // Development only: feed raw MIDI bytes as if a keyboard were connected (browsers that block
+  // Web MIDI, automated checks). Not present in production builds.
+  useEffect(() => {
+    if (process.env.NODE_ENV === "production") return;
+    Reflect.set(window, "__passaggioMidiTest", {
+      connect: async () => {
+        await ensureLiveInstrument();
+        setMidiState("connected");
+      },
+      send: (bytes: number[]) => {
+        const message = parseMidiBytes(bytes);
+        if (message) midiHandlerRef.current(message);
+      },
+    });
+    return () => {
+      Reflect.deleteProperty(window, "__passaggioMidiTest");
+    };
+  });
+
+  async function startRecording() {
+    if (recordingRef.current) return;
+    await ensureLiveInstrument();
+    const start = isPlaying ? Tone.getTransport().seconds : Math.min(currentTime, totalDuration);
+    recordingRef.current = { base: notes, recorded: [], pending: new Map(), sustained: new Map() };
+    // Play the existing notes along (no auto-stop at their end) while the take is recorded.
+    Tone.Transport.stop();
+    Tone.getTransport().seconds = start;
+    setCurrentTime(start);
+    scheduleNotes(false);
+    Tone.Transport.start();
+    setIsPlaying(true);
+    setIsPaused(false);
+    startProgressTimer();
+    setIsRecording(true);
+  }
+
+  function stopRecording() {
+    const take = recordingRef.current;
+    if (!take) return;
+    // Keys still held (or ringing on the pedal) end where the recording stops.
+    take.pending.forEach((held, midi) => finishRecordedNote(midi, held));
+    take.sustained.forEach((held, midi) => finishRecordedNote(midi, held));
+    recordingRef.current = null;
+    setIsRecording(false);
+    stopMidi();
+    if (take.recorded.length === 0) {
+      setNotes(take.base);
+      return;
+    }
+    // One undo step removes the whole take.
+    setNotes([...take.base, ...take.recorded].sort((a, b) => a.time - b.time));
+    setPastNotes((history) => [...history.slice(-49), take.base]);
+    setFutureNotes([]);
+  }
+
+  // Keep the device list current and reconnect the chosen keyboard when it comes back.
+  useEffect(() => {
+    if (!hasSelectedMode || isStemMixerOpen) return;
+    let stopped = false;
+    const tick = async () => {
+      const devices = await refreshMidiDevices();
+      if (stopped) return;
+      const wanted = midiWantedRef.current;
+      if (!wanted) return;
+      const present = devices.some((device) => device.id === wanted);
+      const state = midiStateRef.current;
+      if (!present && state === "connected") {
+        releaseAllLiveVoices();
+        setMidiState("lost");
+      } else if (present && state === "lost") {
+        midiInputBackend()
+          .connect(wanted, (message) => midiHandlerRef.current(message))
+          .then(() => setMidiState("connected"))
+          .catch(() => undefined);
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 2000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [hasSelectedMode, isStemMixerOpen]);
 
   function seekTo(value: number) {
     const nextTime = Math.min(totalDuration, Math.max(0, value));
@@ -2806,6 +2988,49 @@ export default function Home() {
     setExportStatus("");
   }
 
+  /** One part's notes as a MIDI file with the song's tempo map and meter (for the instrument renderer). */
+  function midiBytesForNotes(partNotes: NoteEvent[], name: string): Uint8Array {
+    const midi = new Midi();
+    if (tempoMap) {
+      const scale = midi.header.ppq / tempoMap.ppq;
+      midi.header.tempos = tempoMap.tempos.map((tempo) => ({ ticks: Math.round(tempo.ticks * scale), bpm: tempo.bpm }));
+    } else {
+      midi.header.setTempo(safeTempoBpm);
+    }
+    const denominator = Math.round(timeSignature.denominator);
+    if (isPowerOfTwo(denominator)) {
+      midi.header.timeSignatures = [{ ticks: 0, timeSignature: [Math.round(timeSignature.numerator), denominator] }];
+    }
+    midi.header.update();
+    const track = midi.addTrack();
+    track.name = name;
+    partNotes
+      .slice()
+      .sort((a, b) => a.time - b.time)
+      .forEach((note) => {
+        track.addNote({
+          midi: note.midi,
+          time: note.time,
+          duration: Math.max(MIN_NOTE_DURATION, note.duration),
+          velocity: Math.min(Math.max(note.velocity, 0), 1),
+        });
+        note.bend?.forEach((point) =>
+          track.addPitchBend({ time: note.time + point.time, value: Math.min(Math.max(point.cents / 200, -1), 1) })
+        );
+        if (note.bend) track.addPitchBend({ time: note.time + note.duration, value: 0 });
+      });
+    return midi.toArray();
+  }
+
+  const renderParts: RenderPartSource[] =
+    tracks.length > 0
+      ? tracks.map((info, index) => {
+          const partNotes = notes.filter((note) => (note.track ?? 0) === index);
+          const label = trackLabel(info, index);
+          return { key: index, label, noteCount: partNotes.length, midi: () => midiBytesForNotes(partNotes, label) };
+        })
+      : [{ key: -1, label: copy.allNotes, noteCount: notes.length, midi: () => midiBytesForNotes(notes, "Passaggio") }];
+
   function exportEditedMidi() {
     const numerator = Math.round(timeSignature.numerator);
     const denominator = Math.round(timeSignature.denominator);
@@ -3018,6 +3243,44 @@ export default function Home() {
             </div>
           </div>
 
+          {stemSourceFile && (
+            <div className="stem-source-row">
+              <div>
+                <strong>{copy.sourceTrackTitle}</strong>
+                <span>{copy.sourceTrackHint}</span>
+              </div>
+              <div className="stem-midi-actions">
+                <button
+                  onClick={() => { void convertStemTrackToMidi("source"); }}
+                  disabled={stemMidiConversions.source.isProcessing}
+                >
+                  {copy.convertSourceAsPiano}
+                </button>
+                <span>{stemMidiConversions.source.status || copy.sourcePianoHint}</span>
+                {(stemMidiConversions.source.isProcessing || stemMidiConversions.source.progress > 0) && (
+                  <div className="processing-track" aria-label={`${stemMidiConversions.source.progress}% ${copy.processed}`}>
+                    <div style={{ width: `${stemMidiConversions.source.progress}%` }} />
+                  </div>
+                )}
+                {stemMidiConversions.source.isProcessing && (
+                  <button type="button" className="job-cancel-button" onClick={() => cancelStemConversion("source")}>
+                    {copy.cancelJob}
+                  </button>
+                )}
+                {stemMidiConversions.source.result && (
+                  <div className="stem-midi-result-actions">
+                    <button onClick={() => { void openStemMidiEditor("source"); }}>
+                      {copy.openMidiEditor}
+                    </button>
+                    <a href={stemMidiConversions.source.result.midiUrl} download={stemMidiConversions.source.result.midiFileName}>
+                      {copy.stemDownload}
+                    </a>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="stem-track-list">
             {importedStemNames.map((stemName, index) => {
               const stemUrl = stemResult.stems[stemName];
@@ -3086,6 +3349,11 @@ export default function Home() {
                           <div className="processing-track" aria-label={`${midiConversion.progress}% ${copy.processed}`}>
                             <div style={{ width: `${midiConversion.progress}%` }} />
                           </div>
+                        )}
+                        {midiConversion.isProcessing && (
+                          <button type="button" className="job-cancel-button" onClick={() => cancelStemConversion(stemName)}>
+                            {copy.cancelJob}
+                          </button>
                         )}
                         {midiConversion.result && (
                           <div className="stem-midi-result-actions">
@@ -3272,6 +3540,9 @@ export default function Home() {
               <div className="processing-track" aria-label={`${displayedStemProgress}% ${copy.processed}`}>
                 <div style={{ width: `${displayedStemProgress}%` }} />
               </div>
+              <button type="button" className="job-cancel-button" onClick={cancelStemSeparation}>
+                {copy.cancelJob}
+              </button>
             </div>
           </div>
         )}
@@ -3321,6 +3592,11 @@ export default function Home() {
               <div className="processing-status">
                 <p><strong>{copy.processing}</strong> {processingStatus}</p>
                 <div className="processing-track" aria-label={`${processingProgress}% ${copy.processed}`}><div style={{ width: `${processingProgress}%` }} /></div>
+                {isProcessing && (
+                  <button type="button" className="job-cancel-button" onClick={cancelAudioTranscription}>
+                    {copy.cancelJob}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -3349,8 +3625,8 @@ export default function Home() {
         <div className="playback-controls">
           <div className="transport-buttons">
             <button className="primary-action" onClick={() => void playMidi()} disabled={notes.length === 0 || isProcessing || isInstrumentLoading}>{isPaused ? copy.resume : copy.play}</button>
-            <button onClick={pauseMidi} disabled={!isPlaying}>{copy.pause}</button>
-            <button onClick={stopMidi} disabled={!isPlaying && !isPaused}>{copy.stop}</button>
+            <button onClick={pauseMidi} disabled={!isPlaying || isRecording}>{copy.pause}</button>
+            <button onClick={isRecording ? stopRecording : stopMidi} disabled={!isPlaying && !isPaused}>{copy.stop}</button>
           </div>
           <label className="sound-picker">
             <span>{copy.sound}</span>
@@ -3419,6 +3695,52 @@ export default function Home() {
             })}
           </div>
         )}
+        <div className="midi-keyboard-panel" aria-label={copy.midiKeyboard}>
+          <strong>{copy.midiKeyboard}</strong>
+          {midiState === "unsupported" ? (
+            <span className="midi-keyboard-status">{copy.midiUnsupported}</span>
+          ) : (
+            <>
+              <select
+                aria-label={copy.midiChooseDevice}
+                value={midiDeviceId}
+                onChange={(event) => setMidiDeviceId(event.target.value)}
+                disabled={midiState === "connected"}
+              >
+                <option value="">{midiDevices.length ? copy.midiChooseDevice : copy.midiNoDevice}</option>
+                {midiDevices.map((device) => (
+                  <option key={device.id} value={device.id}>{device.name}</option>
+                ))}
+              </select>
+              {midiState === "connected" || midiState === "lost" ? (
+                <button type="button" onClick={() => void disconnectMidiDevice()}>{copy.midiDisconnect}</button>
+              ) : (
+                <button type="button" onClick={() => void connectMidiDevice(midiDeviceId)} disabled={!midiDeviceId}>{copy.midiConnect}</button>
+              )}
+              <button
+                type="button"
+                className={`midi-record-button${isRecording ? " is-recording" : ""}`}
+                onClick={() => void (isRecording ? stopRecording() : startRecording())}
+                disabled={midiState !== "connected" && !isRecording}
+                aria-pressed={isRecording}
+              >
+                {isRecording ? copy.stopRecording : `● ${copy.record}`}
+              </button>
+              <span className="midi-keyboard-status" aria-live="polite">
+                {isRecording
+                  ? copy.recordingHint
+                  : midiState === "connected"
+                    ? copy.midiConnected
+                    : midiState === "lost"
+                      ? copy.midiLost
+                      : midiState === "error"
+                        ? midiError
+                        : ""}
+              </span>
+            </>
+          )}
+        </div>
+        <InstrumentRenderPanel language={language} parts={renderParts} />
         <label className="transport-timeline">
           <span>{formatTime(currentTime)} <em>/</em> {formatTime(totalDuration)}</span>
           <input type="range" min="0" max={Math.max(totalDuration, 0)} step="0.01" value={Math.min(currentTime, totalDuration)} onChange={(event) => seekTo(Number(event.target.value))} disabled={notes.length === 0} />

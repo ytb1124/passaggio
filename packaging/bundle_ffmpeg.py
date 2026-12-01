@@ -1,4 +1,7 @@
-"""Bundle an arm64 ffmpeg and its Homebrew dylib closure for Passaggio.
+"""Bundle an arm64 ffmpeg and ffprobe and their Homebrew dylib closure for Passaggio.
+
+ffprobe is needed too: Piano mode (Transkun) reads compressed audio such as MP3 through it, and the
+desktop app's PATH has no Homebrew.
 
 The resulting directory is consumed as a Tauri resource.  System frameworks
 and Apple-provided libraries are intentionally not copied; Homebrew dylibs are
@@ -53,12 +56,20 @@ def main() -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     lib_dir.mkdir(parents=True, exist_ok=True)
 
-    bundled_ffmpeg = bin_dir / "ffmpeg"
-    # copyfile avoids carrying Homebrew's provenance xattr into the app.
-    shutil.copyfile(FFMPEG.resolve(), bundled_ffmpeg)
-    bundled_ffmpeg.chmod(0o755)
+    sources = [FFMPEG, FFMPEG.parent / "ffprobe"]
+    for source in sources:
+        if not source.exists():
+            raise SystemExit(f"{source.name} not found: {source}")
+    executables = []
+    for source in sources:
+        bundled = bin_dir / source.name
+        # copyfile avoids carrying Homebrew's provenance xattr into the app.
+        shutil.copyfile(source.resolve(), bundled)
+        bundled.chmod(0o755)
+        executables.append(bundled)
+    bundled_ffmpeg = executables[0]
 
-    queue = [FFMPEG.resolve()]
+    queue = [source.resolve() for source in sources]
     seen: set[Path] = set()
     copied: dict[str, Path] = {}
     while queue:
@@ -80,7 +91,7 @@ def main() -> None:
 
     # Rewrite every copied Homebrew reference.  The executable is one level
     # below lib/, while dylibs sit next to each other in lib/.
-    files = [bundled_ffmpeg, *sorted(lib_dir.glob("*.dylib"))]
+    files = [*executables, *sorted(lib_dir.glob("*.dylib"))]
     for current in files:
         for dep in deps(current):
             source = resolve_dep(dep, current)
@@ -89,9 +100,9 @@ def main() -> None:
             target = lib_dir / source.name
             if not target.exists():
                 continue
-            replacement = f"@loader_path/../lib/{target.name}" if current == bundled_ffmpeg else f"@loader_path/{target.name}"
+            replacement = f"@loader_path/../lib/{target.name}" if current in executables else f"@loader_path/{target.name}"
             subprocess.run(["install_name_tool", "-change", dep, replacement, str(current)], check=True)
-        if current != bundled_ffmpeg:
+        if current not in executables:
             subprocess.run(["install_name_tool", "-id", f"@loader_path/{current.name}", str(current)], check=True)
 
     # install_name_tool invalidates the Homebrew ad-hoc signatures. Re-sign
@@ -100,14 +111,16 @@ def main() -> None:
     for library in sorted(lib_dir.glob("*.dylib")):
         subprocess.run(["xattr", "-d", "com.apple.provenance", str(library)], check=False)
         subprocess.run(["codesign", "--force", "--sign", "-", str(library)], check=True)
-    subprocess.run(["codesign", "--force", "--sign", "-", str(bundled_ffmpeg)], check=True)
+    for executable in executables:
+        subprocess.run(["codesign", "--force", "--sign", "-", str(executable)], check=True)
     # macOS may re-attach provenance while signing copied files; remove it
     # after signing as well so the unsigned local resource is executable.
     for library in sorted(lib_dir.glob("*.dylib")):
         subprocess.run(["xattr", "-d", "com.apple.provenance", str(library)], check=False)
-    subprocess.run(["xattr", "-d", "com.apple.provenance", str(bundled_ffmpeg)], check=False)
+    for executable in executables:
+        subprocess.run(["xattr", "-d", "com.apple.provenance", str(executable)], check=False)
 
-    print(f"Bundled {bundled_ffmpeg}")
+    print(f"Bundled {', '.join(str(executable) for executable in executables)}")
     print(f"Bundled {len(list(lib_dir.glob('*.dylib')))} dylibs")
 
 

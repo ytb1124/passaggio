@@ -57,6 +57,36 @@ app.add_middleware(
 app.mount("/outputs", StaticFiles(directory=str(OUTPUT_DIR)), name="outputs")
 
 JOBS: dict[str, dict] = {}
+# One cancel token per job: POST /api/jobs/{id}/cancel stops its worker processes.
+CANCEL_TOKENS: dict[str, pipeline.CancelToken] = {}
+
+
+def start_job(job_id: str, target, *args) -> None:
+    """Run a job function in a thread with its own cancel token; a cancelled job ends as
+    status "Cancelled." with cancelled=True, and its upload and outputs are removed."""
+    token = CANCEL_TOKENS[job_id] = pipeline.CancelToken()
+
+    def work():
+        pipeline.use_cancel_token(token)
+        try:
+            target(job_id, *args)
+        except pipeline.JobCancelled:
+            pass
+        finally:
+            CANCEL_TOKENS.pop(job_id, None)
+            if token.cancelled:
+                _mark_cancelled(job_id)
+                shutil.rmtree(OUTPUT_DIR / job_id, ignore_errors=True)
+                for upload in UPLOAD_DIR.glob(f"{job_id}.*"):
+                    upload.unlink(missing_ok=True)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _mark_cancelled(job_id: str) -> None:
+    job = JOBS.get(job_id)
+    if job is not None:
+        job.update({"status": "Cancelled.", "error": "Cancelled.", "result": None, "cancelled": True})
 
 
 def output_url(job_id: str, file_name: str) -> str:
@@ -241,12 +271,8 @@ async def transcribe(
         "error": None,
         "result": None,
     }
-    threading.Thread(
-        target=process_job,
-        args=(job_id, input_audio, mode, backend or None,
-              {"beat_grid": _flag(beatGrid), "quantize": _strength(quantize), "pitch_bend": _flag(pitchBend)}),
-        daemon=True,
-    ).start()
+    start_job(job_id, process_job, input_audio, mode, backend or None,
+              {"beat_grid": _flag(beatGrid), "quantize": _strength(quantize), "pitch_bend": _flag(pitchBend)})
     return {"jobId": job_id}
 
 
@@ -268,11 +294,7 @@ async def separate(
         "error": None,
         "result": None,
     }
-    threading.Thread(
-        target=process_separate_job,
-        args=(job_id, input_audio, model),
-        daemon=True,
-    ).start()
+    start_job(job_id, process_separate_job, input_audio, model)
     return {"jobId": job_id}
 
 
@@ -298,12 +320,8 @@ async def drums(
         "error": None,
         "result": None,
     }
-    threading.Thread(
-        target=process_drums_job,
-        args=(job_id, input_audio, do_separate, backend or None,
-              {"beat_grid": _flag(beatGrid), "quantize": _strength(quantize)}),
-        daemon=True,
-    ).start()
+    start_job(job_id, process_drums_job, input_audio, do_separate, backend or None,
+              {"beat_grid": _flag(beatGrid), "quantize": _strength(quantize)})
     return {"jobId": job_id}
 
 
@@ -366,9 +384,7 @@ async def studio(
             return None
 
     JOBS[job_id] = {"jobId": job_id, "mode": "studio", "progress": 0, "status": "Queued.", "error": None, "result": None}
-    threading.Thread(target=process_studio_job,
-                     args=(job_id, input_media, stems_dir, seconds(start) or 0.0, seconds(duration)),
-                     daemon=True).start()
+    start_job(job_id, process_studio_job, input_media, stems_dir, seconds(start) or 0.0, seconds(duration))
     return {"jobId": job_id}
 
 
@@ -385,14 +401,17 @@ async def studio_rerender(studio_job_id: str, sounds: str = Form("{}")):
     job_id = str(uuid4())
     JOBS[job_id] = {"jobId": job_id, "mode": "studio-rerender", "progress": 0, "status": "Queued.", "error": None, "result": None}
 
-    def work():
+    def work(job_id: str):
         try:
             result = pipeline.studio_rerender(OUTPUT_DIR / studio_job_id, chosen, progress=_progress_callback(job_id))
             update_job(job_id, progress=100, status="Done.", result=_web_studio_result(result))
+        except pipeline.JobCancelled:
+            raise
         except Exception as error:
             update_job(job_id, progress=100, status="Error.", error=str(error))
 
-    threading.Thread(target=work, daemon=True).start()
+    # A cancelled re-render keeps the studio job's folder: only this job's own (empty) folder is removed.
+    start_job(job_id, work)
     return {"jobId": job_id}
 
 
@@ -402,14 +421,67 @@ async def install_studio_samples():
     job_id = str(uuid4())
     JOBS[job_id] = {"jobId": job_id, "mode": "install-samples", "progress": 0, "status": "Queued.", "error": None, "result": None}
 
-    def work():
+    def work(job_id: str):
         try:
             update_job(job_id, progress=100, status="Done.",
                        result=pipeline.install_studio_samples(progress=_progress_callback(job_id)))
+        except pipeline.JobCancelled:
+            raise
         except Exception as error:
             update_job(job_id, progress=100, status="Error.", error=str(error))
 
-    threading.Thread(target=work, daemon=True).start()
+    start_job(job_id, work)
+    return {"jobId": job_id}
+
+
+@app.post("/api/instruments")
+async def instruments():
+    """List the VST3 / Audio Unit instruments on this machine (a job; poll /api/jobs/{id}).
+    result = {instruments: [{format, id, name, manufacturer, path?}], failed: [{name, error}]}."""
+    job_id = str(uuid4())
+    JOBS[job_id] = {"jobId": job_id, "mode": "instruments", "progress": 0, "status": "Queued.", "error": None, "result": None}
+
+    def work(job_id: str):
+        try:
+            update_job(job_id, progress=100, status="Done.", result=pipeline.list_instruments(progress=_progress_callback(job_id)))
+        except pipeline.JobCancelled:
+            raise
+        except Exception as error:
+            update_job(job_id, progress=100, status="Error.", error=str(error))
+
+    start_job(job_id, work)
+    return {"jobId": job_id}
+
+
+@app.post("/api/instrument-render")
+async def instrument_render(files: list[UploadFile] = File(...), parts: str = Form(...)):
+    """Play MIDI parts through the user's own instruments and mix them (a job).
+    files[i] is the MIDI of parts[i]; parts = JSON [{label, instrument: {format, id, path?, name}}].
+    result = {audioUrl, audioFileName, parts: [{label, instrument, ok, error?}], mode: "instrument-render"}."""
+    try:
+        chosen = json.loads(parts or "[]")
+        assert isinstance(chosen, list) and len(chosen) == len(files) and chosen
+    except (ValueError, AssertionError):
+        return {"error": "Send one MIDI file per part."}
+    job_id = str(uuid4())
+    for index, (upload, part) in enumerate(zip(files, chosen)):
+        midi_path = UPLOAD_DIR / f"{job_id}.part{index + 1}.mid"
+        await save_upload(upload, midi_path)
+        part["midiPath"] = str(midi_path)
+    JOBS[job_id] = {"jobId": job_id, "mode": "instrument-render", "progress": 0, "status": "Queued.", "error": None, "result": None}
+
+    def work(job_id: str):
+        try:
+            result = pipeline.render_instruments(chosen, OUTPUT_DIR / job_id, progress=_progress_callback(job_id))
+            audio = Path(result.pop("audioPath"))
+            result["audioUrl"] = f"{output_url(job_id, audio.name)}?v={uuid4().hex[:8]}"
+            update_job(job_id, progress=100, status="Done.", result=result)
+        except pipeline.JobCancelled:
+            raise
+        except Exception as error:
+            update_job(job_id, progress=100, status="Error.", error=str(error))
+
+    start_job(job_id, work)
     return {"jobId": job_id}
 
 
@@ -418,3 +490,18 @@ async def get_job(job_id: str):
     if job_id not in JOBS:
         return {"error": "Job not found"}
     return JOBS[job_id]
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    """Stop a running job: its worker processes are killed and its upload and outputs removed.
+    The job then reads status "Cancelled.", error "Cancelled.", cancelled true."""
+    job = JOBS.get(job_id)
+    if job is None:
+        return {"error": "Job not found"}
+    token = CANCEL_TOKENS.get(job_id)
+    if token is None or job.get("result") is not None:
+        return {"jobId": job_id, "cancelled": bool(job.get("cancelled")), "status": job.get("status")}
+    await run_in_threadpool(token.cancel)
+    _mark_cancelled(job_id)
+    return {"jobId": job_id, "cancelled": True, "status": "Cancelled."}

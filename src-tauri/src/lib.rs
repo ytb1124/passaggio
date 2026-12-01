@@ -2,10 +2,13 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Serialize, Clone)]
@@ -22,6 +25,107 @@ fn emit_backend_event(app: &AppHandle, job_id: &str, event: Value) {
   if let Err(error) = app.emit("passaggio://backend-event", payload) {
     eprintln!("Failed to emit backend event: {error}");
   }
+}
+
+/// Running jobs: job id -> CLI process id (also its process group id).
+fn running_jobs() -> &'static Mutex<HashMap<String, u32>> {
+  static JOBS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+  JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cancelled_jobs() -> &'static Mutex<HashSet<String>> {
+  static CANCELLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+  CANCELLED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn send_signal(signal: &str, target: &str) {
+  let _ = Command::new("/bin/kill").arg(signal).arg(target).status();
+}
+
+/// Stop a running job. The CLI gets SIGTERM (it stops its own worker processes and reports
+/// "cancelled"); anything left in its process group gets SIGKILL a few seconds later.
+/// The job folder is removed when the CLI has exited.
+#[tauri::command]
+fn cancel_job(job_id: String) -> Result<bool, String> {
+  let pid = running_jobs().lock().map_err(|e| e.to_string())?.get(&job_id).copied();
+  let Some(pid) = pid else {
+    return Ok(false);
+  };
+  cancelled_jobs().lock().map_err(|e| e.to_string())?.insert(job_id);
+  send_signal("-TERM", &pid.to_string());
+  std::thread::spawn(move || {
+    std::thread::sleep(Duration::from_secs(4));
+    send_signal("-KILL", &format!("-{pid}"));
+  });
+  Ok(true)
+}
+
+// ---------------------------------------------------------------- MIDI keyboard input
+// The macOS WebView has no Web MIDI, so the app reads the port here (midir/CoreMIDI) and sends
+// each message's raw bytes to the page as "passaggio://midi" ({bytes}).
+
+#[derive(Debug, Serialize, Clone)]
+struct MidiInputDevice {
+  id: String,
+  name: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct MidiBytes {
+  bytes: Vec<u8>,
+}
+
+fn midi_connection() -> &'static Mutex<Option<midir::MidiInputConnection<()>>> {
+  static CONNECTION: OnceLock<Mutex<Option<midir::MidiInputConnection<()>>>> = OnceLock::new();
+  CONNECTION.get_or_init(|| Mutex::new(None))
+}
+
+#[tauri::command]
+fn midi_list_inputs() -> Result<Vec<MidiInputDevice>, String> {
+  let input = midir::MidiInput::new("Passaggio").map_err(|e| e.to_string())?;
+  Ok(
+    input
+      .ports()
+      .iter()
+      .map(|port| MidiInputDevice {
+        id: port.id(),
+        name: input.port_name(port).unwrap_or_else(|_| port.id()),
+      })
+      .collect(),
+  )
+}
+
+#[tauri::command]
+fn midi_connect(app: AppHandle, id: String) -> Result<(), String> {
+  let mut slot = midi_connection().lock().map_err(|e| e.to_string())?;
+  if let Some(old) = slot.take() {
+    old.close();
+  }
+  let mut input = midir::MidiInput::new("Passaggio").map_err(|e| e.to_string())?;
+  input.ignore(midir::Ignore::All);
+  let port = input
+    .find_port_by_id(&id)
+    .ok_or_else(|| "That MIDI input is not connected.".to_string())?;
+  let connection = input
+    .connect(
+      &port,
+      "passaggio-in",
+      move |_stamp, message, _| {
+        let _ = app.emit("passaggio://midi", MidiBytes { bytes: message.to_vec() });
+      },
+      (),
+    )
+    .map_err(|e| e.to_string())?;
+  *slot = Some(connection);
+  Ok(())
+}
+
+#[tauri::command]
+fn midi_disconnect() -> Result<(), String> {
+  if let Some(connection) = midi_connection().lock().map_err(|e| e.to_string())?.take() {
+    connection.close();
+  }
+  Ok(())
 }
 
 fn safe_file_name(file_name: &str) -> String {
@@ -125,6 +229,41 @@ fn start_studio_rerender(app: AppHandle, job_dir: String, sounds: String) -> Res
   spawn_job(app, "studio-rerender".to_string(), None, None, None, extra, None)
 }
 
+/// List the VST3 / Audio Unit instruments installed on this Mac (backend/pipeline.py list_instruments).
+#[tauri::command]
+fn start_list_instruments(app: AppHandle) -> Result<String, String> {
+  spawn_job(app, "instruments".to_string(), None, None, None, Vec::new(), None)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RenderPart {
+  midi: Vec<u8>,
+  label: String,
+  instrument: Value,
+}
+
+/// Play MIDI parts through the user's own instruments and mix them to one WAV
+/// (backend/pipeline.py render_instruments). Each part brings its own MIDI bytes.
+#[tauri::command]
+fn start_instrument_render(app: AppHandle, parts: Vec<RenderPart>) -> Result<String, String> {
+  if parts.is_empty() {
+    return Err("Choose an instrument for at least one track.".to_string());
+  }
+  let staging = std::env::temp_dir()
+    .join("passaggio")
+    .join(format!("render-parts-{}", SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos()));
+  fs::create_dir_all(&staging).map_err(|error| format!("Could not prepare the parts: {error}"))?;
+  let mut listed = Vec::new();
+  for (index, part) in parts.iter().enumerate() {
+    let name = format!("part{}.mid", index + 1);
+    fs::write(staging.join(&name), &part.midi).map_err(|error| format!("Could not write a part: {error}"))?;
+    listed.push(json!({"midiPath": name, "label": part.label, "instrument": part.instrument}));
+  }
+  let parts_file = staging.join("parts.json");
+  fs::write(&parts_file, Value::Array(listed).to_string()).map_err(|error| format!("Could not write the parts: {error}"))?;
+  spawn_job(app, "instrument-render".to_string(), None, None, None, vec!["--parts".into(), parts_file.into_os_string()], None)
+}
+
 /// Download and unpack the studio sample pack (backend/pipeline.py install_studio_samples).
 #[tauri::command]
 fn start_install_samples(app: AppHandle) -> Result<String, String> {
@@ -141,7 +280,10 @@ fn spawn_job(
   beat_grid: Option<bool>,
 ) -> Result<String, String> {
   // "studio" is the fancam -> studio version demo (backend/pipeline.py studio()).
-  if !matches!(kind.as_str(), "transcribe" | "separate" | "studio" | "studio-rerender" | "install-samples") {
+  if !matches!(
+    kind.as_str(),
+    "transcribe" | "separate" | "studio" | "studio-rerender" | "install-samples" | "instruments" | "instrument-render"
+  ) {
     return Err(format!("Unsupported backend job: {kind}"));
   }
 
@@ -199,10 +341,14 @@ fn spawn_job(
   };
   command
     .current_dir(&project_root)
+    // Own process group, so a cancel can reach everything the CLI started.
+    .process_group(0)
     .env("PYTHONUNBUFFERED", "1")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-  if kind != "install-samples" && kind != "studio-rerender" {
+  if kind == "instrument-render" {
+    command.arg("--output-dir").arg(&output_dir);
+  } else if !matches!(kind.as_str(), "install-samples" | "studio-rerender" | "instruments") {
     let input_path = input_path.ok_or("This job needs an input file.")?;
     command.arg("--input").arg(&input_path).arg("--output-dir").arg(&output_dir);
   }
@@ -226,6 +372,9 @@ fn spawn_job(
   let stderr = child.stderr.take();
   let app_for_job = app.clone();
   let job_id_for_job = job_id.clone();
+  if let Ok(mut jobs) = running_jobs().lock() {
+    jobs.insert(job_id.clone(), child.id());
+  }
 
   std::thread::spawn(move || {
     if let Some(stderr) = stderr {
@@ -244,7 +393,7 @@ fn spawn_job(
         Ok(line) if line.trim().is_empty() => continue,
         Ok(line) => match serde_json::from_str::<Value>(&line) {
           Ok(event) => {
-            if matches!(event.get("type").and_then(Value::as_str), Some("completed" | "error")) {
+            if matches!(event.get("type").and_then(Value::as_str), Some("completed" | "error" | "cancelled")) {
               saw_terminal_event = true;
             }
             emit_backend_event(&app_for_job, &job_id_for_job, event);
@@ -255,7 +404,22 @@ fn spawn_job(
       }
     }
 
-    match child.wait() {
+    let waited = child.wait();
+    if let Ok(mut jobs) = running_jobs().lock() {
+      jobs.remove(&job_id_for_job);
+    }
+    let was_cancelled = cancelled_jobs()
+      .lock()
+      .map(|mut cancelled| cancelled.remove(&job_id_for_job))
+      .unwrap_or(false);
+    if was_cancelled {
+      let _ = fs::remove_dir_all(&job_dir);
+      if !saw_terminal_event {
+        emit_backend_event(&app_for_job, &job_id_for_job, json!({"type": "cancelled"}));
+      }
+      return;
+    }
+    match waited {
       Ok(status) if !status.success() && !saw_terminal_event => emit_backend_event(
         &app_for_job,
         &job_id_for_job,
@@ -281,7 +445,13 @@ pub fn run() {
       start_raw_job,
       start_studio_from_stems,
       start_studio_rerender,
-      start_install_samples
+      start_install_samples,
+      cancel_job,
+      start_list_instruments,
+      start_instrument_render,
+      midi_list_inputs,
+      midi_connect,
+      midi_disconnect
     ])
     .setup(|app| {
       if cfg!(debug_assertions) {
@@ -295,4 +465,40 @@ pub fn run() {
     })
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod midi_tests {
+  /// Needs a virtual MIDI source named "Passaggio Test Keyboard" that plays a phrase once the
+  /// file in PASSAGGIO_MIDI_GO exists (eval/tools/virtual_midi_keyboard.py). Run with
+  /// `cargo test -- --ignored midi_reads_virtual_keyboard`.
+  #[test]
+  #[ignore]
+  fn midi_reads_virtual_keyboard() {
+    let devices = super::midi_list_inputs().expect("list inputs");
+    let device = devices
+      .iter()
+      .find(|device| device.name.contains("Passaggio Test Keyboard"))
+      .expect("virtual keyboard listed");
+    let mut input = midir::MidiInput::new("Passaggio test").unwrap();
+    input.ignore(midir::Ignore::All);
+    let port = input.find_port_by_id(&device.id).expect("port by id");
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _connection = input
+      .connect(&port, "passaggio-test", move |_, message, _| { let _ = tx.send(message.to_vec()); }, ())
+      .expect("connect");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    std::fs::write(std::env::var("PASSAGGIO_MIDI_GO").expect("PASSAGGIO_MIDI_GO"), b"go").unwrap();
+    let mut got = Vec::new();
+    while let Ok(message) = rx.recv_timeout(std::time::Duration::from_secs(4)) {
+      got.push(message);
+    }
+    assert_eq!(
+      got,
+      vec![
+        vec![0x90, 60, 100], vec![0x80, 60, 0], vec![0x90, 64, 60], vec![0xB0, 64, 127],
+        vec![0x80, 64, 0], vec![0xB0, 64, 0], vec![0x90, 67, 120], vec![0x90, 67, 0],
+      ]
+    );
+  }
 }

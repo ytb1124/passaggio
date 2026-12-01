@@ -7,11 +7,14 @@ whether to expose those results over HTTP or through a desktop sidecar.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -38,6 +41,7 @@ DRUM_VELOCITY_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "drum_velocity.py
 BEAT_GRID_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "beat_grid.py"
 MUSIC_CONTEXT_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "music_context.py"
 STUDIO_RENDER_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "studio_render.py"
+PLUGIN_HOST_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "plugin_host.py"
 PITCH_BEND_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "bass_pitch_bend.py"
 NOTE_VELOCITY_SCRIPT_PATH = BASE_DIR / "backend" / "scripts" / "note_velocity.py"
 # 피치 벤드 f0 추출기(eval/heldout/pitchbend_eval.py 홀드아웃 결과로 선택). 환경변수로 바꿀 수 있다.
@@ -87,26 +91,118 @@ def _basic_pitch_cmd(*args: str) -> list[str]:
     return [_py(), "-m", "basic_pitch", *args]
 
 
+class JobCancelled(Exception):
+    """The user cancelled the job. Not a CalledProcessError/OSError, so no fallback engine runs."""
+
+
+class CancelToken:
+    """Running worker processes of one job; cancel() kills each one's whole process group."""
+
+    def __init__(self) -> None:
+        self.cancelled = False
+        self._procs: set[subprocess.Popen] = set()
+        self._lock = threading.Lock()
+
+    def add(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.add(proc)
+            cancelled = self.cancelled
+        if cancelled:
+            _kill_group(proc)
+
+    def discard(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled = True
+            procs = list(self._procs)
+        for proc in procs:
+            _kill_group(proc)
+
+
+def _kill_group(proc: subprocess.Popen, grace: float = 3.0) -> None:
+    """SIGTERM the worker's process group (it runs in its own session), SIGKILL after a grace period."""
+
+    def send(sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    send(signal.SIGTERM)
+
+    def finish() -> None:
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+        send(signal.SIGKILL)  # also reaches grandchildren that outlived their parent
+
+    threading.Thread(target=finish, daemon=True).start()
+
+
+# The web API runs each job in its own thread and sets a token there; the CLI uses the process-wide one.
+_CURRENT_TOKEN: contextvars.ContextVar[CancelToken | None] = contextvars.ContextVar("passaggio_job", default=None)
+PROCESS_TOKEN = CancelToken()
+
+
+def use_cancel_token(token: CancelToken) -> None:
+    _CURRENT_TOKEN.set(token)
+
+
+def current_cancel_token() -> CancelToken:
+    return _CURRENT_TOKEN.get() or PROCESS_TOKEN
+
+
+def check_cancelled() -> None:
+    if current_cancel_token().cancelled:
+        raise JobCancelled("Cancelled.")
+
+
 def _emit(progress: ProgressCallback | None, value: int, status: str) -> None:
+    check_cancelled()
     if progress is not None:
         progress(value, status)
 
 
-def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
-    """Run a worker command and keep its normal logs off the JSON stdout."""
+def _run(command: list[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a worker command and keep its normal logs off the JSON stdout.
+
+    The worker gets its own session so a cancel can stop it with everything it started.
+    """
+    token = current_cancel_token()
+    check_cancelled()
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    token.add(proc)
     try:
-        completed = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except subprocess.CalledProcessError as error:
-        if error.stdout:
-            print(error.stdout, file=sys.stderr, end="")
-        if error.stderr:
-            print(error.stderr, file=sys.stderr, end="")
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc, grace=1.0)
+        proc.communicate()
+        token.discard(proc)
+        raise RuntimeError(f"Timed out after {timeout:.0f} s.") from None
+    except BaseException:
+        _kill_group(proc, grace=1.0)
         raise
+    finally:
+        token.discard(proc)
+    if token.cancelled:
+        raise JobCancelled("Cancelled.")
+    completed = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    if proc.returncode != 0:
+        if stdout:
+            print(stdout, file=sys.stderr, end="")
+        if stderr:
+            print(stderr, file=sys.stderr, end="")
+        raise subprocess.CalledProcessError(proc.returncode, command, stdout, stderr)
     if completed.stdout:
         print(completed.stdout, file=sys.stderr, end="")
     if completed.stderr:
@@ -1061,3 +1157,146 @@ def install_studio_samples(progress: ProgressCallback | None = None, url: str | 
     archive.unlink(missing_ok=True)
     _emit(progress, 100, "Done.")
     return {"mode": "install-samples", "path": str(dest), "installed": True}
+
+
+# ---------------------------------------------------------------- the user's own instruments (VST3 / AU)
+# Audio Units go through the native helper passaggio-au-render (packaging/au_render): loading an AU
+# through pedalboard took 45-80 s per plugin here, macOS loads one in ~0.02 s. VST3 instruments go
+# through pedalboard (GPL-3.0) in backend/scripts/plugin_host.py. Every plugin runs in its own
+# process with a timeout, so a plugin that crashes or hangs cannot take the app down.
+
+INSTRUMENT_PROBE_TIMEOUT = 60.0
+INSTRUMENT_RENDER_TIMEOUT = 300.0
+
+
+def _au_render_cmd() -> list[str] | None:
+    candidates = []
+    if os.environ.get("PASSAGGIO_AU_RENDER"):
+        candidates.append(Path(os.environ["PASSAGGIO_AU_RENDER"]))
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent.parent / "passaggio-au-render" / "passaggio-au-render")
+    candidates.append(BASE_DIR / "dist" / "passaggio-au-render" / "passaggio-au-render")
+    for path in candidates:
+        if path.is_file():
+            return [str(path)]
+    return None
+
+
+def _instrument_cache_path() -> Path:
+    return Path.home() / "Library" / "Application Support" / "Passaggio" / "vst3-instruments.json"
+
+
+def list_instruments(progress: ProgressCallback | None = None) -> dict:
+    """Instruments installed on this Mac: {"instruments": [...], "failed": [...]}.
+
+    Each instrument is {"format": "au"|"vst3", "id": ..., "name": ..., "manufacturer": ...};
+    VST3 ones also carry "path". "failed" lists plugins that would not load, with the reason.
+    """
+    _emit(progress, 10, "Looking for Audio Unit instruments...")
+    instruments: list[dict] = []
+    failed: list[dict] = []
+    au = _au_render_cmd()
+    if au is not None:
+        try:
+            for item in json.loads(_run([*au, "list"], timeout=60).stdout.strip().splitlines()[-1]):
+                instruments.append({"format": "au", **item})
+        except (subprocess.CalledProcessError, RuntimeError, ValueError, IndexError) as error:
+            failed.append({"name": "Audio Units", "error": str(error)[:200]})
+
+    _emit(progress, 40, "Looking for VST3 instruments...")
+    cache_path = _instrument_cache_path()
+    try:
+        cache = json.loads(cache_path.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    candidates = _last_json_line(_run(_script_cmd(PLUGIN_HOST_SCRIPT_PATH, "candidates"), timeout=60).stdout)
+    vst3 = [c for c in (candidates if isinstance(candidates, list) else []) if c.get("format") == "vst3"]
+    for number, bundle in enumerate(vst3):
+        path = bundle["path"]
+        try:
+            stamp = str(Path(path).stat().st_mtime)
+        except OSError:
+            continue
+        entry = cache.get(path)
+        if not entry or entry.get("stamp") != stamp:
+            _emit(progress, 40 + int(55 * number / max(1, len(vst3))), f"Checking {Path(path).stem}...")
+            try:
+                probed = json.loads(_run(_script_cmd(PLUGIN_HOST_SCRIPT_PATH, "probe", path),
+                                         timeout=INSTRUMENT_PROBE_TIMEOUT).stdout.strip().splitlines()[-1])
+                entry = {"stamp": stamp, "plugins": probed}
+            except (subprocess.CalledProcessError, RuntimeError, ValueError, IndexError) as error:
+                entry = {"stamp": stamp, "plugins": [], "error": str(error).strip().splitlines()[-1][:200] if str(error).strip() else "Could not load."}
+            cache[path] = entry
+        if entry.get("error"):
+            failed.append({"name": Path(path).stem, "error": entry["error"]})
+        for plugin in entry.get("plugins", []):
+            if plugin.get("isInstrument"):
+                instruments.append({"format": "vst3", "id": f"vst3:{path}:{plugin['name']}", "path": path,
+                                    "name": plugin["name"], "manufacturer": ""})
+            elif plugin.get("error"):
+                failed.append({"name": plugin["name"], "error": plugin["error"]})
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache))
+    except OSError:
+        pass
+    _emit(progress, 100, "Done.")
+    return {"instruments": instruments, "failed": failed}
+
+
+def render_instruments(parts: list[dict], output_dir: Path, progress: ProgressCallback | None = None) -> dict:
+    """Plays MIDI parts through the chosen instruments and mixes them into one WAV.
+
+    parts: [{"midiPath": ..., "label": ..., "instrument": {"format": "au"|"vst3", "id": ..., "path"?, "name"?}}].
+    A part whose instrument fails is reported and left out; the job fails only if every part fails.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rendered, report = [], []
+    for number, part in enumerate(parts):
+        inst = part.get("instrument") or {}
+        label = str(part.get("label") or f"Track {number + 1}")
+        _emit(progress, 5 + int(85 * number / max(1, len(parts))), f"Playing {label} with {inst.get('name', 'the instrument')}...")
+        wav = output_dir / f"part_{number + 1}.wav"
+        try:
+            if inst.get("format") == "au":
+                cmd = _au_render_cmd()
+                if cmd is None:
+                    raise RuntimeError("The Audio Unit renderer is missing from this build.")
+                _run([*cmd, "render", str(inst["id"]), str(part["midiPath"]), str(wav), "2.0"], timeout=INSTRUMENT_RENDER_TIMEOUT)
+            elif inst.get("format") == "vst3":
+                _run(_script_cmd(PLUGIN_HOST_SCRIPT_PATH, "render", str(inst["path"]), str(inst.get("name", "")),
+                                 str(part["midiPath"]), str(wav)), timeout=INSTRUMENT_RENDER_TIMEOUT)
+            else:
+                raise RuntimeError("Unknown instrument format.")
+            audio, sr = sf.read(str(wav), dtype="float32", always_2d=True)
+            if audio.shape[1] == 1:
+                audio = np.repeat(audio, 2, axis=1)
+            rendered.append((audio[:, :2], sr))
+            report.append({"label": label, "instrument": inst.get("name"), "ok": True})
+        except JobCancelled:
+            raise
+        except (subprocess.CalledProcessError, RuntimeError, OSError, KeyError) as error:
+            detail = (getattr(error, "stderr", "") or str(error)).strip().splitlines()
+            report.append({"label": label, "instrument": inst.get("name"), "ok": False,
+                           "error": (detail[-1] if detail else "Failed.")[:200]})
+    if not rendered:
+        raise RuntimeError("No part could be played: " + "; ".join(r.get("error", "") for r in report))
+    _emit(progress, 92, "Mixing...")
+    sr = rendered[0][1]
+    length = max(len(a) for a, rate in rendered if rate == sr)
+    mix = np.zeros((length, 2), dtype=np.float32)
+    for audio, rate in rendered:
+        if rate == sr:
+            mix[: len(audio)] += audio
+    peak = float(np.max(np.abs(mix))) if mix.size else 0.0
+    if peak > 0.98:  # keep the sum from clipping; quieter mixes are left as the instruments made them
+        mix *= 0.98 / peak
+    out = output_dir / "instrument_render.wav"
+    sf.write(str(out), mix, sr, subtype="PCM_16")
+    for audio_file in output_dir.glob("part_*.wav"):
+        audio_file.unlink(missing_ok=True)
+    _emit(progress, 100, "Done.")
+    return {"audioPath": str(out.resolve()), "audioFileName": out.name, "parts": report, "mode": "instrument-render"}

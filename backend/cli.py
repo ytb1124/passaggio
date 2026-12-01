@@ -8,6 +8,7 @@ import os
 import sys
 import traceback
 import runpy
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,14 @@ def build_parser() -> argparse.ArgumentParser:
     rerender_parser.add_argument("--job-dir", required=True, type=Path)
     rerender_parser.add_argument("--sounds", default="{}", help='JSON {"<track index>": "piano"|...|"off"}')
 
+    subparsers.add_parser("instruments", help="List the VST3 / Audio Unit instruments installed on this Mac")
+    render_parser = subparsers.add_parser(
+        "instrument-render", help="Play MIDI parts through the user's own instruments and mix them to WAV"
+    )
+    render_parser.add_argument("--parts", required=True, type=Path,
+                               help='JSON [{"midiPath": ..., "label": ..., "instrument": {...}}]')
+    render_parser.add_argument("--output-dir", required=True, type=Path)
+
     install_parser = subparsers.add_parser("install-samples", help="Download and unpack the studio sample pack")
     install_parser.add_argument("--url", default=None)
 
@@ -139,6 +148,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command == "instruments":
+        return pipeline.list_instruments(progress=progress_event)
+    if args.command == "instrument-render":
+        parts_file = args.parts.expanduser().resolve()
+        parts = json.loads(parts_file.read_text())
+        for part in parts:  # MIDI paths in the parts file are relative to it
+            part["midiPath"] = str((parts_file.parent / part["midiPath"]).resolve())
+        return pipeline.render_instruments(parts, args.output_dir.expanduser().resolve(), progress=progress_event)
     if args.command == "install-samples":
         return pipeline.install_studio_samples(progress=progress_event, url=args.url)
     if args.command == "studio-rerender":
@@ -171,8 +188,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _on_sigterm(signum, frame) -> None:
+    """The desktop app's cancel: stop worker processes, then unwind to main()."""
+    if pipeline.PROCESS_TOKEN.cancelled:
+        return
+    pipeline.PROCESS_TOKEN.cancel()
+    raise pipeline.JobCancelled("Cancelled.")
+
+
 def main() -> int:
     args = build_parser().parse_args()
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         result = run(args)
         if args.command == "separate":
@@ -186,7 +212,7 @@ def main() -> int:
                     "device": result.get("device"),
                 }
             )
-        elif args.command in ("studio", "studio-rerender", "install-samples"):
+        elif args.command in ("studio", "studio-rerender", "install-samples", "instruments", "instrument-render"):
             emit({"type": "completed", **result})
         else:
             completed = {
@@ -203,6 +229,9 @@ def main() -> int:
                 completed["drumsStemPath"] = result["drumsStemPath"]
             emit(completed)
         return 0
+    except pipeline.JobCancelled:
+        emit({"type": "cancelled"})
+        return 130
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)
         emit({"type": "error", "error": "Interrupted"})

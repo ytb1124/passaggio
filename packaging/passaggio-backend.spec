@@ -47,6 +47,7 @@ for package in (
     "dettato",
     "rotary_embedding_torch",
     "einops",
+    "pedalboard",  # VST3 instruments (GPL-3.0); Audio Units go through dist/passaggio-au-render
 ):
     package_datas, package_binaries, package_hiddenimports = collect_all(package)
     datas.extend(package_datas)

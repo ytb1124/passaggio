@@ -1622,3 +1622,159 @@ select {
   color: #647084;
   font-size: 12px;
 }
+
+/* Mixer row for the original file (before splitting), converted in Piano mode. */
+.stem-source-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  margin-bottom: 12px;
+  padding: 14px;
+  border: 1px solid rgba(75, 85, 99, 0.16);
+  border-radius: 18px;
+  background: rgba(242, 243, 245, 0.72);
+}
+
+.stem-source-row > div:first-child {
+  display: grid;
+  gap: 3px;
+}
+
+.stem-source-row strong {
+  color: #101827;
+  font-size: 14px;
+}
+
+.stem-source-row > div:first-child span {
+  color: #6b7280;
+  font-size: 12px;
+}
+
+.stem-source-row .stem-midi-actions > button {
+  width: auto;
+  justify-self: start;
+  padding: 0 16px;
+}
+
+/* Cancel for a running job: quiet, so it is not mistaken for the main action. */
+.stem-midi-actions > button.job-cancel-button,
+.job-cancel-button {
+  justify-self: start;
+  width: auto;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid rgba(75, 85, 99, 0.24);
+  border-radius: 999px;
+  color: #4b5563;
+  font-size: 11px;
+  font-weight: 750;
+  background: rgba(255, 255, 255, 0.8);
+}
+
+.stem-progress-modal .job-cancel-button {
+  margin-top: 14px;
+}
+
+.processing-status .job-cancel-button {
+  margin-top: 8px;
+}
+
+.stem-source-row .stem-midi-result-actions {
+  max-width: 360px;
+}
+
+/* MIDI keyboard: device, connect, record. */
+.midi-keyboard-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 4px;
+  font-size: 12px;
+}
+
+.midi-keyboard-panel select {
+  min-width: 180px;
+  font-size: 12px;
+}
+
+.midi-keyboard-panel button {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.midi-record-button.is-recording {
+  border-color: rgba(255, 59, 48, 0.5);
+  color: #ffffff;
+  background: #ff3b30;
+}
+
+.midi-keyboard-status {
+  color: #5f6c7d;
+}
+
+/* "Play with my instruments" (VST3 / Audio Unit offline render). */
+.instrument-render-panel {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 6px;
+  padding: 12px 14px;
+  border: 1px solid rgba(75, 85, 99, 0.14);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.55);
+  font-size: 12px;
+}
+
+.instrument-render-heading {
+  display: grid;
+  gap: 2px;
+}
+
+.instrument-render-heading span,
+.instrument-render-note {
+  color: #5f6c7d;
+}
+
+.instrument-render-panel > button,
+.instrument-render-actions > button:first-child {
+  justify-self: start;
+  min-height: 30px;
+  padding: 0 14px;
+  font-size: 12px;
+}
+
+.instrument-render-rows {
+  display: grid;
+  gap: 6px;
+}
+
+.instrument-render-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 220px) minmax(0, 360px);
+  align-items: center;
+  gap: 10px;
+}
+
+.instrument-render-row small {
+  opacity: 0.6;
+}
+
+.instrument-render-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.instrument-render-actions .processing-track {
+  width: 180px;
+}
+
+.instrument-render-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}

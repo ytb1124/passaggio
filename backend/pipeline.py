@@ -1209,7 +1209,13 @@ def list_instruments(progress: ProgressCallback | None = None) -> dict:
         cache = json.loads(cache_path.read_text())
     except (OSError, ValueError):
         cache = {}
-    candidates = _last_json_line(_run(_script_cmd(PLUGIN_HOST_SCRIPT_PATH, "candidates"), timeout=60).stdout)
+    # The candidate list is a JSON array (not an object), so it is read from the last line directly.
+    try:
+        lines = _run(_script_cmd(PLUGIN_HOST_SCRIPT_PATH, "candidates"), timeout=60).stdout.strip().splitlines()
+        candidates = json.loads(lines[-1]) if lines else []
+    except (subprocess.CalledProcessError, RuntimeError, ValueError) as error:
+        candidates = []
+        failed.append({"name": "VST3", "error": str(error)[:200]})
     vst3 = [c for c in (candidates if isinstance(candidates, list) else []) if c.get("format") == "vst3"]
     for number, bundle in enumerate(vst3):
         path = bundle["path"]

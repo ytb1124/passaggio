@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
+import re
 import sys
 from pathlib import Path
 
@@ -26,13 +28,34 @@ PLUGIN_DIRS = [
 ]
 
 
+_INSTRUMENT_CATEGORY = re.compile(rb"\x00Instrument\|[A-Za-z|]+\x00")
+
+
 def _vst3_is_instrument(bundle: Path) -> bool:
+    """moduleinfo.json (newer VST3 SDK) when there is one; otherwise the sub-category string the
+    plugin factory carries in its binary ("Instrument|Synth" ...). Many VST3s (Surge XT, FabFilter,
+    iZotope) have no moduleinfo.json. Shells that host hundreds of plugins (Waves) are skipped:
+    listing one took minutes, and their instruments are also installed as Audio Units."""
+    if bundle.name.lower().startswith("waveshell"):
+        return False
     info = bundle / "Contents/Resources/moduleinfo.json"
     try:
         text = info.read_text(errors="ignore")
+        return '"Instrument' in text or "|Instrument" in text
+    except OSError:
+        pass
+    macos = bundle / "Contents/MacOS"
+    try:
+        binaries = [path for path in macos.iterdir() if path.is_file()]
     except OSError:
         return False
-    return '"Instrument' in text or "|Instrument" in text
+    for binary in binaries[:1]:
+        try:
+            with binary.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                return _INSTRUMENT_CATEGORY.search(data) is not None
+        except (OSError, ValueError):
+            return False
+    return False
 
 
 def cmd_candidates() -> list[dict]:
